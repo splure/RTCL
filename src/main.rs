@@ -1,0 +1,62 @@
+#![windows_subsystem = "windows"]
+
+mod hotkey;
+mod overlay;
+mod profile;
+mod render;
+mod startup;
+mod ui;
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{MB_OK, MessageBoxW};
+
+/// State shared by the settings window and the overlay thread.
+pub struct State {
+    pub settings: profile::Settings,
+    pub dirty: bool,
+    /// Whether each global hotkey (show/hide, next profile) could be registered.
+    pub hotkey_ok: [bool; 2],
+}
+
+pub type Shared = Arc<Mutex<State>>;
+
+pub fn lock(shared: &Shared) -> MutexGuard<'_, State> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+fn main() -> eframe::Result {
+    // Must happen before any window exists, or Windows rescales and blurs the overlay.
+    // SAFETY: plain Win32 calls with valid, NUL-terminated strings.
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        CreateMutexW(std::ptr::null(), 1, wide("RTCL.SingleInstance").as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let text = wide("RTCL is already running. Look for it in the system tray.");
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                wide("RTCL").as_ptr(),
+                MB_OK,
+            );
+            return Ok(());
+        }
+    }
+
+    let shared: Shared = Arc::new(Mutex::new(State {
+        settings: profile::Settings::load(),
+        dirty: false,
+        hotkey_ok: [true, true],
+    }));
+    let start_hidden = std::env::args().any(|a| a == "--hidden");
+    ui::run(shared, start_hidden)
+}

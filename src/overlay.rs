@@ -1,0 +1,356 @@
+//! Win32 thread that owns the click-through overlay, the hotkeys and the tray icon.
+//! It never depends on the settings window, so it keeps working while that is hidden.
+
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+use std::sync::mpsc;
+use std::thread;
+
+use eframe::egui;
+use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+use crate::profile::Profile;
+use crate::render::render;
+use crate::{Shared, lock, wide};
+
+pub const WM_REFRESH: u32 = WM_APP + 1;
+const WM_TOGGLE: u32 = WM_APP + 2;
+const WM_SHOW_SETTINGS: u32 = WM_APP + 3;
+const WM_QUIT_APP: u32 = WM_APP + 4;
+const WM_HOTKEYS: u32 = WM_APP + 5;
+const HOTKEY_TOGGLE: i32 = 1;
+const HOTKEY_NEXT: i32 = 2;
+
+pub struct Monitor {
+    pub device: String,
+    pub rect: RECT,
+    pub primary: bool,
+}
+
+pub fn monitors() -> Vec<Monitor> {
+    unsafe extern "system" fn add(handle: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> i32 {
+        // SAFETY: `list` is the Vec passed to EnumDisplayMonitors below, alive for the whole call.
+        unsafe {
+            let mut info: MONITORINFOEXW = zeroed();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(handle, &mut info as *mut _ as *mut MONITORINFO) != 0 {
+                let len = info
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szDevice.len());
+                (*(list as *mut Vec<Monitor>)).push(Monitor {
+                    device: String::from_utf16_lossy(&info.szDevice[..len]),
+                    rect: info.monitorInfo.rcMonitor,
+                    primary: info.monitorInfo.dwFlags & 1 != 0, // MONITORINFOF_PRIMARY
+                });
+            }
+        }
+        1
+    }
+    let mut list: Vec<Monitor> = Vec::new();
+    // SAFETY: the callback only runs during this call.
+    unsafe { EnumDisplayMonitors(null_mut(), null(), Some(add), &mut list as *mut _ as LPARAM) };
+    list
+}
+
+/// The chosen monitor, or the primary one if it was unplugged.
+pub fn pick<'a>(monitors: &'a [Monitor], device: &str) -> Option<&'a Monitor> {
+    monitors
+        .iter()
+        .find(|m| m.device == device)
+        .or_else(|| monitors.iter().find(|m| m.primary))
+        .or_else(|| monitors.first())
+}
+
+/// Handle used by the settings window to talk to this thread.
+#[derive(Clone, Copy)]
+pub struct Overlay {
+    hwnd: isize,
+}
+
+impl Overlay {
+    fn post(&self, message: u32) {
+        // SAFETY: posting to a window handle is safe from any thread.
+        unsafe { PostMessageW(self.hwnd as HWND, message, 0, 0) };
+    }
+
+    pub fn refresh(&self) {
+        self.post(WM_REFRESH);
+    }
+
+    pub fn toggle(&self) {
+        self.post(WM_TOGGLE);
+    }
+
+    /// Registers the hotkeys saved in the settings again, after they changed.
+    pub fn reload_hotkeys(&self) {
+        self.post(WM_HOTKEYS);
+    }
+
+    /// Saves and exits the whole app.
+    pub fn quit(&self) {
+        self.post(WM_QUIT_APP);
+    }
+}
+
+/// Registers both hotkeys from the settings and records which ones worked.
+fn register_hotkeys(hwnd: HWND, shared: &Shared) {
+    let mut state = lock(shared);
+    let keys = [state.settings.toggle_key, state.settings.next_key];
+    for (i, key) in keys.iter().enumerate() {
+        let id = i as i32 + 1;
+        // SAFETY: our own window; unregistering an id that is not registered is harmless.
+        state.hotkey_ok[i] = unsafe {
+            UnregisterHotKey(hwnd, id);
+            RegisterHotKey(hwnd, id, key.mods | MOD_NOREPEAT, key.vk) != 0
+        };
+    }
+}
+
+pub fn spawn(shared: Shared, ctx: egui::Context, settings_window: isize) -> Overlay {
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || run(shared, ctx, settings_window as HWND, send));
+    receive.recv().expect("overlay thread failed to start")
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: forwarding the arguments Windows gave us.
+    unsafe {
+        if msg == WM_DISPLAYCHANGE {
+            PostMessageW(hwnd, WM_REFRESH, 0, 0);
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+fn run(shared: Shared, ctx: egui::Context, settings_window: HWND, ready: mpsc::Sender<Overlay>) {
+    // SAFETY: all handles are created and used on this thread only.
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let class = wide("RTCLOverlay");
+        let mut wc: WNDCLASSW = zeroed();
+        wc.lpfnWndProc = Some(wndproc);
+        wc.hInstance = instance;
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class.as_ptr(),
+            wide("RTCL overlay").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        assert!(!hwnd.is_null(), "could not create the overlay window");
+
+        register_hotkeys(hwnd, &shared);
+        let tray = build_tray(hwnd);
+        SetTimer(hwnd, 1, 1000, None);
+        let _ = ready.send(Overlay {
+            hwnd: hwnd as isize,
+        });
+        draw(hwnd, &shared);
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            let command = match msg.message {
+                WM_HOTKEY if msg.wParam == HOTKEY_TOGGLE as WPARAM => WM_TOGGLE,
+                WM_HOTKEY if msg.wParam == HOTKEY_NEXT as WPARAM => {
+                    let mut state = lock(&shared);
+                    state.settings.selected =
+                        (state.settings.selected + 1) % state.settings.profiles.len();
+                    state.dirty = true;
+                    WM_REFRESH
+                }
+                other => other,
+            };
+            match command {
+                WM_REFRESH if msg.hwnd == hwnd => {
+                    draw(hwnd, &shared);
+                    ctx.request_repaint();
+                }
+                WM_TOGGLE if msg.hwnd == hwnd => {
+                    {
+                        let mut state = lock(&shared);
+                        state.settings.hidden = !state.settings.hidden;
+                        state.dirty = true;
+                    }
+                    draw(hwnd, &shared);
+                    ctx.request_repaint();
+                }
+                WM_HOTKEYS if msg.hwnd == hwnd => {
+                    register_hotkeys(hwnd, &shared);
+                    ctx.request_repaint();
+                }
+                WM_SHOW_SETTINGS if msg.hwnd == hwnd => {
+                    ShowWindow(settings_window, SW_SHOW);
+                    ShowWindow(settings_window, SW_RESTORE);
+                    SetForegroundWindow(settings_window);
+                    ctx.request_repaint();
+                }
+                WM_QUIT_APP if msg.hwnd == hwnd => break,
+                WM_TIMER if msg.hwnd == hwnd => {
+                    // Games and other topmost windows can push us down; put ourselves back.
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    let mut state = lock(&shared);
+                    if std::mem::take(&mut state.dirty) {
+                        state.settings.save();
+                    }
+                }
+                _ => {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+
+        lock(&shared).settings.save();
+        drop(tray); // removes the icon before the process ends
+        std::process::exit(0);
+    }
+}
+
+fn build_tray(hwnd: HWND) -> Option<tray_icon::TrayIcon> {
+    let menu = Menu::new();
+    let show = MenuItem::new("Settings", true, None);
+    let toggle = MenuItem::new("Show / hide crosshair", true, None);
+    let exit = MenuItem::new("Exit", true, None);
+    menu.append_items(&[&show, &toggle, &exit]).ok()?;
+
+    let target = hwnd as isize;
+    // SAFETY: posting to a window handle is safe from any thread.
+    let post = move |message| unsafe {
+        PostMessageW(target as HWND, message, 0, 0);
+    };
+    let (show_id, toggle_id, exit_id) = (show.id().clone(), toggle.id().clone(), exit.id().clone());
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
+        if event.id == show_id {
+            post(WM_SHOW_SETTINGS);
+        } else if event.id == toggle_id {
+            post(WM_TOGGLE);
+        } else if event.id == exit_id {
+            post(WM_QUIT_APP);
+        }
+    })));
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        if let TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
+        } = event
+        {
+            post(WM_SHOW_SETTINGS);
+        }
+    }));
+
+    let icon = render(&Profile {
+        gap: 3,
+        length: 9,
+        thickness: 4,
+        ..Default::default()
+    });
+    let size = icon.size as u32;
+    TrayIconBuilder::new()
+        .with_tooltip("RTCL")
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_icon(Icon::from_rgba(icon.pixels, size, size).ok()?)
+        .build()
+        .ok()
+}
+
+/// Renders the current profile and places it on the monitor in physical pixels.
+fn draw(hwnd: HWND, shared: &Shared) {
+    let (profile, device, visible) = {
+        let state = lock(shared);
+        (
+            state.settings.current().clone(),
+            state.settings.monitor.clone(),
+            !state.settings.hidden,
+        )
+    };
+    // SAFETY: GDI objects are created, used and released within this function.
+    unsafe {
+        if !visible {
+            ShowWindow(hwnd, SW_HIDE);
+            return;
+        }
+        let all = monitors();
+        let Some(monitor) = pick(&all, &device) else {
+            return;
+        };
+        let bitmap = render(&profile);
+        let size = bitmap.size as i32;
+
+        let screen = GetDC(null_mut());
+        let memory = CreateCompatibleDC(screen);
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = size;
+        info.bmiHeader.biHeight = -size; // top-down
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut bits = null_mut();
+        let dib = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if !dib.is_null() {
+            let target = std::slice::from_raw_parts_mut(bits as *mut u8, bitmap.pixels.len());
+            let (target, _) = target.as_chunks_mut::<4>();
+            for (out, p) in target.iter_mut().zip(bitmap.pixels.as_chunks::<4>().0) {
+                out.copy_from_slice(&[p[2], p[1], p[0], p[3]]); // BGRA
+            }
+            let old = SelectObject(memory, dib);
+            let r = monitor.rect;
+            let position = POINT {
+                x: r.left + (r.right - r.left) / 2 - size / 2 + profile.offset_x,
+                y: r.top + (r.bottom - r.top) / 2 - size / 2 + profile.offset_y,
+            };
+            let extent = SIZE { cx: size, cy: size };
+            let origin = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            UpdateLayeredWindow(
+                hwnd, screen, &position, &extent, memory, &origin, 0, &blend, ULW_ALPHA,
+            );
+            SelectObject(memory, old);
+            DeleteObject(dib);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        DeleteDC(memory);
+        ReleaseDC(null_mut(), screen);
+    }
+}
