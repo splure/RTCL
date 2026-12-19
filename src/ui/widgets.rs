@@ -1,4 +1,4 @@
-﻿//! Theme palettes and the small widgets every page shares.
+//! Theme palettes and the small widgets every page shares.
 
 use std::ops::RangeInclusive;
 
@@ -6,11 +6,12 @@ use eframe::egui::{self, Color32, CornerRadius, FontFamily, Stroke};
 
 use crate::render::parse_color;
 
-/// Colours for one theme: grey page, cards, one blue accent.
+/// Colours for one theme: deep navy page, cards, one coral accent.
 #[derive(Clone, Copy)]
 pub struct Pal {
     pub accent: Color32,
     pub accent_hover: Color32,
+    pub on_accent: Color32,
     pub background: Color32,
     pub card: Color32,
     pub surface: Color32,
@@ -27,34 +28,39 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
 }
 
 const LIGHT: Pal = Pal {
-    accent: rgb(0, 113, 227),
-    accent_hover: rgb(0, 119, 237),
-    background: rgb(245, 245, 247),
+    accent: rgb(212, 71, 71),
+    accent_hover: rgb(228, 98, 98),
+    on_accent: rgb(255, 255, 255),
+    background: rgb(243, 246, 251),
     card: rgb(255, 255, 255),
-    surface: rgb(232, 232, 237),
-    surface_hover: rgb(222, 222, 227),
-    line: rgb(210, 210, 215),
-    ink: rgb(29, 29, 31),
-    muted: rgb(110, 110, 115),
-    thumb: rgb(190, 190, 196),
-    danger: rgb(215, 0, 21),
+    surface: rgb(236, 240, 247),
+    surface_hover: rgb(222, 230, 244),
+    line: rgb(214, 222, 235),
+    ink: rgb(14, 22, 36),
+    muted: rgb(96, 110, 132),
+    thumb: rgb(255, 255, 255),
+    danger: rgb(212, 40, 60),
 };
 
 const DARK: Pal = Pal {
-    accent: rgb(10, 132, 255),
-    accent_hover: rgb(64, 156, 255),
+    accent: rgb(212, 71, 71),
+    accent_hover: rgb(228, 98, 98),
+    on_accent: rgb(255, 255, 255),
     background: rgb(0, 0, 0),
-    card: rgb(28, 28, 30),
-    surface: rgb(44, 44, 46),
-    surface_hover: rgb(58, 58, 60),
-    line: rgb(72, 72, 74),
-    ink: rgb(245, 245, 247),
-    muted: rgb(152, 152, 157),
-    thumb: rgb(120, 120, 128),
-    danger: rgb(255, 69, 58),
+    card: rgb(10, 10, 10),
+    surface: rgb(20, 20, 20),
+    surface_hover: rgb(34, 34, 34),
+    line: rgb(38, 38, 38),
+    ink: rgb(240, 240, 240),
+    muted: rgb(160, 160, 160),
+    thumb: rgb(240, 240, 240),
+    danger: rgb(255, 99, 99),
 };
 
-pub const PILL: CornerRadius = CornerRadius::same(255);
+/// Controls, as on Lynx: small rounded rectangles.
+pub const PILL: CornerRadius = CornerRadius::same(6);
+/// Fully round, for the primary button only.
+pub const ROUND: CornerRadius = CornerRadius::same(255);
 pub const SWATCHES: [&str; 6] = [
     "#00FF66", "#00E5FF", "#FF2D55", "#FFE600", "#FF00E5", "#FFFFFF",
 ];
@@ -68,12 +74,9 @@ pub fn display_font(size: f32) -> egui::FontId {
 }
 
 pub fn heading(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(14.0);
-    ui.label(
-        egui::RichText::new(text)
-            .font(display_font(17.0))
-            .color(pal(ui).ink),
-    );
+    ui.add_space(12.0);
+    ui.label(egui::RichText::new(text).size(12.0).color(pal(ui).muted));
+    ui.add_space(-2.0);
 }
 
 pub fn pill(text: &str) -> egui::Button<'_> {
@@ -81,9 +84,9 @@ pub fn pill(text: &str) -> egui::Button<'_> {
 }
 
 pub fn primary(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(text.to_owned()).color(Color32::WHITE))
+    egui::Button::new(egui::RichText::new(text.to_owned()).color(pal(ui).on_accent))
         .fill(pal(ui).accent)
-        .corner_radius(PILL)
+        .corner_radius(ROUND)
 }
 
 /// A dim aim-training range behind a crosshair preview: wall, floor, and
@@ -139,8 +142,9 @@ pub fn range_scene(painter: &egui::Painter, rect: egui::Rect, radius: u8) {
 pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::new()
         .fill(pal(ui).card)
-        .corner_radius(18)
-        .inner_margin(22)
+        .stroke(Stroke::new(1.0, pal(ui).line))
+        .corner_radius(8)
+        .inner_margin(16)
         .show(ui, |ui| {
             ui.set_min_height(ui.available_height());
             add(ui)
@@ -159,7 +163,7 @@ pub fn segmented<T: PartialEq + Copy>(
         for &(label, value) in options {
             let on = value == current;
             let text =
-                egui::RichText::new(label).color(if on { Color32::WHITE } else { pal(ui).ink });
+                egui::RichText::new(label).color(if on { pal(ui).on_accent } else { pal(ui).ink });
             let button = egui::Button::new(text).corner_radius(PILL).selected(on);
             if ui.add(button).clicked() && !on {
                 picked = Some(value);
@@ -174,8 +178,8 @@ pub fn check(ui: &mut egui::Ui, value: &mut bool, label: &str) {
     let colors = pal(ui);
     let galley =
         ui.painter()
-            .layout_no_wrap(label.into(), egui::FontId::proportional(14.0), colors.ink);
-    let box_size = 18.0;
+            .layout_no_wrap(label.into(), egui::FontId::proportional(13.0), colors.ink);
+    let box_size = 16.0;
     let size = egui::vec2(box_size + 8.0 + galley.size().x + 10.0, 24.0);
     let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
     if response.clicked() {
@@ -217,7 +221,7 @@ pub fn check(ui: &mut egui::Ui, value: &mut bool, label: &str) {
         if second > 0.0 {
             line.push(points[1].lerp(points[2], second));
         }
-        painter.add(egui::Shape::line(line, Stroke::new(2.0, Color32::WHITE)));
+        painter.add(egui::Shape::line(line, Stroke::new(2.0, colors.on_accent)));
     }
     painter.galley(
         egui::pos2(
@@ -274,7 +278,7 @@ pub fn visuals(base: egui::Visuals, p: Pal) -> egui::Visuals {
     visuals.override_text_color = Some(p.ink);
     visuals.weak_text_color = Some(p.muted);
     visuals.selection.bg_fill = p.accent;
-    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.selection.stroke = Stroke::new(1.0, p.on_accent);
     visuals.slider_trailing_fill = true;
     let widgets = &mut visuals.widgets;
     for (widget, fill) in [
@@ -285,8 +289,8 @@ pub fn visuals(base: egui::Visuals, p: Pal) -> egui::Visuals {
     ] {
         widget.weak_bg_fill = fill;
         widget.bg_fill = fill;
-        widget.bg_stroke = Stroke::NONE;
-        widget.corner_radius = CornerRadius::same(10);
+        widget.bg_stroke = Stroke::new(1.0, p.line);
+        widget.corner_radius = CornerRadius::same(6);
         widget.fg_stroke = Stroke::new(1.0, p.ink);
     }
     // Slider handles take bg_fill.
@@ -326,10 +330,25 @@ pub fn setup_style(ctx: &egui::Context) {
     ctx.set_visuals_of(egui::Theme::Light, visuals(egui::Visuals::light(), LIGHT));
     ctx.set_visuals_of(egui::Theme::Dark, visuals(egui::Visuals::dark(), DARK));
     ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.button_padding = egui::vec2(14.0, 5.0);
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(12.0, 4.0);
+        style.spacing.interact_size.y = 26.0;
+        for (text_style, size) in [
+            (egui::TextStyle::Body, 13.0),
+            (egui::TextStyle::Button, 13.0),
+            (egui::TextStyle::Small, 11.0),
+            (egui::TextStyle::Monospace, 12.0),
+        ] {
+            if let Some(font) = style.text_styles.get_mut(&text_style) {
+                font.size = size;
+            }
+        }
         style.spacing.slider_rail_height = 4.0;
         // Hover and press colour changes ease over this long.
         style.animation_time = 0.14;
+        // Thin overlay scrollbars and a longer, softer scroll glide.
+        style.spacing.scroll = egui::style::ScrollStyle::floating();
+        style.scroll_animation =
+            egui::style::ScrollAnimation::new(900.0, egui::Rangef::new(0.2, 0.45));
     });
 }

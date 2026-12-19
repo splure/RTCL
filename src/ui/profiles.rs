@@ -20,7 +20,7 @@ enum Op {
     Delete(usize),
     Rename(usize, String),
     Share(usize),
-    Add(Profile),
+    Add(Box<Profile>),
     Paste,
 }
 
@@ -117,7 +117,7 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         for preset in presets() {
                             if ui.add(pill(&preset.name)).clicked() {
-                                ops.push(Op::Add(preset));
+                                ops.push(Op::Add(Box::new(preset)));
                             }
                         }
                     });
@@ -228,7 +228,7 @@ impl App {
                     self.message = "Duplicated.".into();
                 }
                 Op::Add(profile) => {
-                    self.push_profile(profile);
+                    self.push_profile(*profile);
                     self.message = "Profile added.".into();
                 }
                 Op::Delete(i) => {

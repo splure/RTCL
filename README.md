@@ -4,9 +4,10 @@ A crosshair overlay for Windows, written in Rust. It draws a click-through windo
 
 ## Features
 
-- Shape crosshairs: cross, T style, dot, circle and outline, with size, gap, rotation, opacity and position
-- Pixel painter with 16, 24, 32 and 48 grids, mirroring, and drag-to-draw
-- Custom PNG images
+- Designer tabs for lines, center dot, outline and drawing
+- Line styles: rectangle, triangle, chevron in and out, arc, T shape, text and PNG image, with 1 to 12 arms, gap, rotation, blur and opacity
+- Dot styles: square, diamond, circle and ring, in their own color if you like
+- Pixel painter with 16, 24, 32 and 48 grids and mirroring
 - Saved profiles with share codes
 - Global hotkeys you can change (defaults: `Ctrl+Alt+X` shows or hides, `Ctrl+Alt+C` switches profile)
 - Monitor selection, light and dark themes, optional start with Windows

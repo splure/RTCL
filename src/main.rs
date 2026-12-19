@@ -4,6 +4,7 @@ mod hotkey;
 mod overlay;
 mod profile;
 mod render;
+mod shapes;
 mod startup;
 mod ui;
 

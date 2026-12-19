@@ -5,6 +5,7 @@ use std::io::BufReader;
 use std::sync::{Arc, Mutex};
 
 use crate::profile::Profile;
+use crate::shapes::{Dot, LineStyle, Lines, TextMask, line_style};
 
 const SAMPLES: i32 = 4;
 
@@ -80,7 +81,7 @@ static CACHE: ImageCache = Mutex::new(None);
 fn image_for(p: &Profile) -> Option<Arc<Image>> {
     let key = if p.pixel_mode {
         format!("px:{}:{}", p.pixel_size, p.pixels)
-    } else if p.image_path.is_empty() {
+    } else if p.image_path.is_empty() || line_style(p) != LineStyle::Image {
         return None;
     } else {
         p.image_path.clone()
@@ -102,33 +103,6 @@ fn image_for(p: &Profile) -> Option<Arc<Image>> {
     image
 }
 
-/// Half-open rectangle in pixels relative to the screen centre.
-#[derive(Clone, Copy)]
-struct Rect {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-}
-
-impl Rect {
-    fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
-        Self {
-            x: x as f32,
-            y: y as f32,
-            w: w as f32,
-            h: h as f32,
-        }
-    }
-
-    fn contains(&self, x: f32, y: f32, grow: f32) -> bool {
-        x >= self.x - grow
-            && x < self.x + self.w + grow
-            && y >= self.y - grow
-            && y < self.y + self.h + grow
-    }
-}
-
 pub fn parse_color(text: &str) -> Option<[u8; 3]> {
     let hex = text.trim().strip_prefix('#')?;
     if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -136,36 +110,6 @@ pub fn parse_color(text: &str) -> Option<[u8; 3]> {
     }
     let value = u32::from_str_radix(hex, 16).ok()?;
     Some([(value >> 16) as u8, (value >> 8) as u8, value as u8])
-}
-
-fn rects(p: &Profile) -> Vec<Rect> {
-    let mut rects = Vec::new();
-    if p.cross {
-        let (t, len, gap) = (p.thickness, p.length, p.gap);
-        let (start, end) = (-(t / 2), -(t / 2) + t);
-        rects.push(Rect::new(start - gap - len, start, len, t)); // left
-        rects.push(Rect::new(end + gap, start, len, t)); // right
-        rects.push(Rect::new(start, end + gap, t, len)); // bottom
-        if !p.t_style {
-            rects.push(Rect::new(start, start - gap - len, t, len)); // top
-        }
-    }
-    rects
-}
-
-fn dot_rect(p: &Profile) -> Option<Rect> {
-    p.dot
-        .then(|| Rect::new(-(p.dot_size / 2), -(p.dot_size / 2), p.dot_size, p.dot_size))
-}
-
-impl Rect {
-    /// Inside the rectangle grown by `grow`, but not in the four corner squares of the
-    /// growth. The outline of a dot then reads as a dot rather than a square.
-    fn contains_rounded(&self, x: f32, y: f32, grow: f32) -> bool {
-        let outside_x = x < self.x || x >= self.x + self.w;
-        let outside_y = y < self.y || y >= self.y + self.h;
-        self.contains(x, y, grow) && !(outside_x && outside_y)
-    }
 }
 
 /// Image pixels per screen pixel.
@@ -178,30 +122,57 @@ fn image_scale(p: &Profile, image: &Image) -> f32 {
 }
 
 /// Distance from the centre to the furthest pixel that can be drawn.
-fn half_size(p: &Profile, image: Option<&Image>) -> i32 {
+fn half_size(p: &Profile, image: Option<&Image>, lines: &Lines, text: Option<&TextMask>) -> i32 {
     let reach = if let Some(image) = image {
-        (image.width.max(image.height) as f32 * image_scale(p, image) / 2.0).ceil() as i32 + 1
+        (image.width.max(image.height) as f32 * image_scale(p, image) / 2.0).ceil() + 1.0
     } else {
         let outline = if p.outline { p.outline_size } else { 0 };
-        let cross = if p.cross {
-            p.gap + p.length + p.thickness
-        } else {
-            0
+        let lines = match text {
+            _ if !p.cross => 0.0,
+            Some(mask) => mask.reach(),
+            None => lines.reach(),
         };
-        let dot = if p.dot { p.dot_size } else { 0 };
+        let dot = if p.dot { Dot::new(p).reach() } else { 0.0 };
         let circle = if p.circle {
-            p.radius + p.circle_thickness
+            (p.radius + p.circle_thickness) as f32
         } else {
-            0
+            0.0
         };
-        cross.max(dot).max(circle) + outline
+        lines.max(dot).max(circle) + outline as f32
     };
     let reach = if p.rotation % 90 == 0 {
-        reach as f32
+        reach
     } else {
-        reach as f32 * std::f32::consts::SQRT_2
+        reach * std::f32::consts::SQRT_2
     };
-    reach.ceil() as i32 + 2
+    reach.ceil() as i32 + 2 + p.blur * 2
+}
+
+/// Box blur of premultiplied RGBA, one direction then the other.
+fn blur(pixels: &mut [u8], size: usize, radius: usize) {
+    for horizontal in [true, false] {
+        let source = pixels.to_vec();
+        for y in 0..size {
+            for x in 0..size {
+                let mut sum = [0u32; 4];
+                let at = if horizontal { x } else { y };
+                for k in at.saturating_sub(radius)..=(at + radius).min(size - 1) {
+                    let i = if horizontal {
+                        y * size + k
+                    } else {
+                        k * size + x
+                    } * 4;
+                    for c in 0..4 {
+                        sum[c] += u32::from(source[i + c]);
+                    }
+                }
+                let count = (radius * 2 + 1) as u32;
+                for c in 0..4 {
+                    pixels[(y * size + x) * 4 + c] = ((sum[c] + count / 2) / count) as u8;
+                }
+            }
+        }
+    }
 }
 
 pub fn render(p: &Profile) -> Bitmap {
@@ -214,23 +185,29 @@ pub fn render(p: &Profile) -> Bitmap {
         };
     }
     let image = image.as_deref();
-    let half = half_size(p, image);
+    let style = line_style(p);
+    let lines = Lines::new(p);
+    let text = (style == LineStyle::Text && p.cross)
+        .then(|| TextMask::new(&p.text, (p.length * 3) as f32))
+        .flatten();
+    let half = half_size(p, image, &lines, text.as_ref());
     let size = (half * 2) as usize;
-    let [r, g, b] = parse_color(&p.color).unwrap_or([0, 255, 0]);
-    let fill = [r as f32, g as f32, b as f32, 255.0];
-    let black = [0.0, 0.0, 0.0, 255.0];
+    let solid = |hex: &str, fallback: [u8; 3]| {
+        let [r, g, b] = parse_color(hex).unwrap_or(fallback);
+        [f32::from(r), f32::from(g), f32::from(b), 255.0]
+    };
+    let fill = solid(&p.color, [0, 255, 0]);
+    let [r, g, b, _] = fill;
+    let dot_fill = solid(&p.dot_color, [r as u8, g as u8, b as u8]);
+    let edge = solid(&p.outline_color, [0, 0, 0]);
     let (sin, cos) = (p.rotation as f32).to_radians().sin_cos();
-    let rects = rects(p);
-    let dot = dot_rect(p);
+    let dot = p.dot.then(|| Dot::new(p));
     let grow = p.outline.then_some(p.outline_size as f32);
-    let hub = Rect::new(
-        -(p.thickness / 2),
-        -(p.thickness / 2),
-        p.thickness,
-        p.thickness,
-    );
+    let straight = matches!(style, LineStyle::Rectangle | LineStyle::TShape);
+    let hub_half = p.thickness as f32 / 2.0;
+    let hub_center = if p.thickness % 2 == 1 { 0.5 } else { 0.0 };
     // Centre the circle on the cross, which is half a pixel off for odd widths.
-    let circle_center = if p.thickness % 2 == 1 { 0.5 } else { 0.0 };
+    let circle_center = hub_center;
     let (radius, ring) = (p.radius as f32, p.circle_thickness as f32 / 2.0);
 
     // Premultiplied colour of one point, topmost layer first.
@@ -251,21 +228,33 @@ pub fn render(p: &Profile) -> Bitmap {
                 alpha * 255.0,
             ];
         }
-        if rects.iter().any(|rect| rect.contains(x, y, 0.0))
-            || dot.is_some_and(|d| d.contains(x, y, 0.0))
-        {
+        if dot.is_some_and(|d| d.contains(x, y, 0.0)) {
+            return dot_fill;
+        }
+        if p.cross && lines.contains(x, y, 0.0) {
             return fill;
         }
-        if let Some(o) = grow
-            && (rects.iter().any(|rect| rect.contains(x, y, o))
-                || dot.is_some_and(|d| d.contains_rounded(x, y, o)))
-        {
+        let cover = text.as_ref().map_or(0.0, |t| t.at(x, y));
+        let outlined = grow.is_some_and(|o| {
+            dot.is_some_and(|d| d.contains(x, y, o))
+                || (p.cross && lines.contains(x, y, o))
+                || text.as_ref().is_some_and(|t| t.near(x, y, o))
+        });
+        if outlined {
             // Where the arms nearly meet, the outline would leave a black hole at the centre.
             // Fill it with the crosshair colour instead.
-            if p.cross && hub.contains(x, y, 0.0) {
+            if p.cross
+                && straight
+                && (x - hub_center).abs() < hub_half
+                && (y - hub_center).abs() < hub_half
+            {
                 return fill;
             }
-            return black;
+            // Text edges are soft, so blend them into the outline.
+            return std::array::from_fn(|c| fill[c] * cover + edge[c] * (1.0 - cover));
+        }
+        if cover > 0.0 {
+            return fill.map(|v| v * cover);
         }
         if p.circle {
             let off = ((x - circle_center).hypot(y - circle_center) - radius).abs();
@@ -273,7 +262,7 @@ pub fn render(p: &Profile) -> Bitmap {
                 return fill;
             }
             if grow.is_some_and(|o| off <= ring + o) {
-                return black;
+                return edge;
             }
         }
         [0.0; 4]
@@ -299,6 +288,9 @@ pub fn render(p: &Profile) -> Bitmap {
             let scale = opacity / (SAMPLES * SAMPLES) as f32;
             pixels.extend(sum.map(|v| (v * scale).round() as u8));
         }
+    }
+    if p.blur > 0 {
+        blur(&mut pixels, size, p.blur as usize);
     }
     Bitmap { size, pixels }
 }
@@ -399,6 +391,32 @@ mod tests {
         let flipped = Profile { rotation: 180, ..t };
         assert_eq!(render(&flipped).at(0, -8), GREEN);
         assert_eq!(render(&flipped).at(0, 8), CLEAR);
+    }
+
+    #[test]
+    fn every_line_and_dot_style_draws_inside_its_bitmap() {
+        for (style, name, _) in crate::shapes::LINE_STYLES {
+            if style == LineStyle::Image {
+                continue;
+            }
+            for dot_style in crate::shapes::DOT_STYLES {
+                let p = Profile {
+                    line_style: name.into(),
+                    dot_style: dot_style.into(),
+                    dot: true,
+                    dot_size: 5,
+                    arms: 5,
+                    blur: 2,
+                    ..Default::default()
+                };
+                let b = render(&p);
+                let visible = b.pixels.chunks(4).any(|c| c[3] > 0);
+                assert!(visible, "{name} {dot_style} drew nothing");
+                for i in 0..b.size {
+                    assert_eq!(b.pixels[i * 4 + 3], 0, "{name} is clipped");
+                }
+            }
+        }
     }
 
     #[test]

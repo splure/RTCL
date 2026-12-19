@@ -6,17 +6,24 @@ mod profiles;
 mod settings;
 mod widgets;
 
-use eframe::egui::{self, Align, Color32, Layout, RichText};
+use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_HIDE, ShowWindow};
 
 use crate::overlay::{self, Overlay};
 use crate::profile::Profile;
 use crate::{Shared, lock};
-use widgets::{PILL, display_font, pal, primary};
+use widgets::{display_font, pal, primary};
 
 const MAX_HISTORY: usize = 100;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Caption {
+    Minimize,
+    Maximize,
+    Close,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -46,7 +53,8 @@ struct History {
 pub fn run(shared: Shared, start_hidden: bool) -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([980.0, 700.0])
-        .with_min_inner_size([860.0, 580.0]);
+        .with_min_inner_size([860.0, 580.0])
+        .with_decorations(false);
     if start_hidden {
         viewport = viewport.with_visible(false);
     }
@@ -86,6 +94,8 @@ pub struct App {
     /// The page the entrance animation is running for, and when it started (seconds).
     page_shown: Page,
     page_started: f64,
+    /// +1 when the last tab switch moved right, -1 when left.
+    page_dir: f32,
 }
 
 impl App {
@@ -124,6 +134,7 @@ impl App {
             hide_frames: if start_hidden { 5 } else { 0 },
             page_shown: Page::Home,
             page_started: 0.0,
+            page_dir: 1.0,
         }
     }
 
@@ -195,14 +206,158 @@ impl App {
         }
     }
 
+    /// Dot matrix and drifting snow behind everything.
+    fn backdrop(&self, ui: &egui::Ui) {
+        let colors = pal(ui);
+        let rect = ui.max_rect();
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0.0, colors.background);
+        let dot = colors.ink.gamma_multiply(0.15);
+        let step = 22.0;
+        let mut y = rect.top() + 11.0;
+        while y < rect.bottom() {
+            // Fades towards the bottom of the window.
+            let fade = (1.0 - (y - rect.top()) / rect.height() * 0.75).max(0.0);
+            let mut x = rect.left() + 11.0;
+            while x < rect.right() {
+                painter.circle_filled(egui::pos2(x, y), 1.0, dot.gamma_multiply(fade));
+                x += step;
+            }
+            y += step;
+        }
+        let t = ui.input(|i| i.time) as f32;
+        for i in 0..64u32 {
+            let h = |salt: u32| {
+                let v = (i + 1)
+                    .wrapping_mul(2_654_435_761)
+                    .wrapping_add(salt.wrapping_mul(40_503));
+                ((v ^ (v >> 15)).wrapping_mul(2_246_822_519) >> 8) as f32 / 16_777_216.0
+            };
+            let speed = 14.0 + h(1) * 26.0;
+            let size = 1.2 + h(2) * 2.2;
+            let travel = rect.height() + 24.0;
+            let y = rect.top() - 12.0 + (t * speed + h(3) * travel) % travel;
+            let x = rect.left()
+                + h(4) * rect.width()
+                + (t * 0.7 + h(5) * std::f32::consts::TAU).sin() * 14.0;
+            let color = colors.ink.gamma_multiply(0.2 + h(6) * 0.4);
+            let c = egui::pos2(x, y);
+            if size > 2.2 {
+                // A small six-armed flake.
+                let stroke = Stroke::new(1.0, color);
+                for k in 0..3 {
+                    let a = k as f32 * std::f32::consts::PI / 3.0 + t * 0.2;
+                    let d = egui::vec2(a.cos(), a.sin()) * size;
+                    painter.line_segment([c - d, c + d], stroke);
+                }
+            } else {
+                painter.circle_filled(c, size * 0.6, color);
+            }
+        }
+    }
+
+    fn title_bar(&mut self, ui: &mut egui::Ui) {
+        let colors = pal(ui);
+        egui::Panel::top("title")
+            .show_separator_line(false)
+            .exact_size(34.0)
+            .frame(egui::Frame::new())
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                let drag = ui.interact(
+                    rect,
+                    ui.scope_id().with("drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag.drag_started() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                if drag.double_clicked() {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                let painter = ui.painter();
+                painter.text(
+                    rect.left_center() + egui::vec2(16.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    "RTCL",
+                    display_font(15.0),
+                    colors.ink,
+                );
+                // Window buttons, drawn by hand so they match the theme.
+                let size = egui::vec2(46.0, rect.height());
+                for (n, kind) in [Caption::Minimize, Caption::Maximize, Caption::Close]
+                    .into_iter()
+                    .rev()
+                    .enumerate()
+                {
+                    let r = egui::Rect::from_min_size(
+                        egui::pos2(rect.right() - size.x * (n as f32 + 1.0), rect.top()),
+                        size,
+                    );
+                    let response =
+                        ui.interact(r, ui.scope_id().with(("cap", n)), egui::Sense::click());
+                    let hover = ui.ctx().animate_bool_with_time(
+                        response.id.with("h"),
+                        response.hovered(),
+                        0.12,
+                    );
+                    let fill = if kind == Caption::Close {
+                        colors.danger
+                    } else {
+                        colors.surface_hover
+                    };
+                    painter.rect_filled(r, 0.0, fill.gamma_multiply(hover));
+                    let ink = if kind == Caption::Close && hover > 0.5 {
+                        Color32::WHITE
+                    } else {
+                        colors.ink
+                    };
+                    let s = Stroke::new(1.2, ink);
+                    let c = r.center();
+                    match kind {
+                        Caption::Minimize => {
+                            painter.line_segment(
+                                [c + egui::vec2(-5.0, 0.0), c + egui::vec2(5.0, 0.0)],
+                                s,
+                            );
+                        }
+                        Caption::Maximize => {
+                            painter.rect_stroke(
+                                egui::Rect::from_center_size(c, egui::Vec2::splat(10.0)),
+                                1.0,
+                                s,
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        Caption::Close => {
+                            for d in [egui::vec2(5.0, 5.0), egui::vec2(5.0, -5.0)] {
+                                painter.line_segment([c - d, c + d], s);
+                            }
+                        }
+                    }
+                    if response.clicked() {
+                        let cmd = match kind {
+                            Caption::Minimize => egui::ViewportCommand::Minimized(true),
+                            Caption::Maximize => egui::ViewportCommand::Maximized(!maximized),
+                            // Close is turned into hide-to-tray in `ui`.
+                            Caption::Close => egui::ViewportCommand::Close,
+                        };
+                        ui.ctx().send_viewport_cmd(cmd);
+                    }
+                }
+            });
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let colors = pal(ui);
         let frame = egui::Frame::new()
-            .fill(colors.background)
+            .fill(Color32::TRANSPARENT)
             .inner_margin(egui::Margin {
-                left: 20,
-                right: 20,
-                top: 14,
+                left: 16,
+                right: 16,
+                top: 4,
                 bottom: 8,
             });
         egui::Panel::top("top")
@@ -210,33 +365,42 @@ impl App {
             .frame(frame)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("RTCL")
-                            .font(display_font(22.0))
-                            .color(colors.ink),
-                    );
-                    ui.add_space(14.0);
-                    for (page, label) in [
-                        (Page::Home, "Home"),
-                        (Page::Designer, "Designer"),
-                        (Page::Profiles, "Profiles"),
-                        (Page::Settings, "Settings"),
-                    ] {
-                        let on = self.page == page;
-                        // The highlight and text colour fade between tabs.
-                        let k = ui.ctx().animate_bool_with_time(
-                            ui.scope_id().with(("tab", label)),
-                            on,
-                            0.16,
-                        );
-                        let text =
-                            RichText::new(label).color(colors.muted.lerp_to_gamma(colors.ink, k));
-                        let fill = Color32::TRANSPARENT.lerp_to_gamma(colors.surface, k);
-                        let button = egui::Button::new(text).corner_radius(PILL).fill(fill);
-                        if ui.add(button).clicked() {
-                            self.page = page;
-                        }
-                    }
+                    // Centre the tab group on the window.
+                    let wanted = ui.max_rect().center().x - 150.0;
+                    ui.add_space((wanted - ui.cursor().left()).max(12.0));
+                    egui::Frame::new()
+                        .fill(colors.card)
+                        .stroke(egui::Stroke::new(1.0, colors.line))
+                        .corner_radius(8)
+                        .inner_margin(3)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (page, label) in [
+                                (Page::Home, "Home"),
+                                (Page::Designer, "Designer"),
+                                (Page::Profiles, "Profiles"),
+                                (Page::Settings, "Settings"),
+                            ] {
+                                let on = self.page == page;
+                                // The highlight and text colour fade between tabs.
+                                let k = ui.ctx().animate_bool_with_time(
+                                    ui.scope_id().with(("tab", label)),
+                                    on,
+                                    0.16,
+                                );
+                                let text = RichText::new(label)
+                                    .color(colors.muted.lerp_to_gamma(colors.ink, k));
+                                let fill =
+                                    Color32::TRANSPARENT.lerp_to_gamma(colors.surface_hover, k);
+                                let button = egui::Button::new(text)
+                                    .corner_radius(6)
+                                    .fill(fill)
+                                    .stroke(egui::Stroke::NONE);
+                                if ui.add(button).clicked() {
+                                    self.page = page;
+                                }
+                            }
+                        });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (hidden, names, mut selected) = {
                             let state = lock(&self.shared);
@@ -258,7 +422,7 @@ impl App {
                         }
                         let before = selected;
                         egui::ComboBox::from_id_salt("quick-profile")
-                            .width(170.0)
+                            .width(150.0)
                             .show_index(ui, &mut selected, names.len(), |i| names[i].clone());
                         if selected != before {
                             self.select(selected);
@@ -287,15 +451,29 @@ impl eframe::App for App {
             ui.ctx().request_repaint();
         }
 
+        self.backdrop(ui);
+        self.title_bar(ui);
         self.top_bar(ui);
+        // Keep the snow moving, but not while hidden in the tray.
+        // SAFETY: our own window handle.
+        if self.window != 0 && unsafe { IsWindowVisible(self.window as HWND) } != 0 {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+        }
         // Each page fades in and rises a few pixels. The same easing runs at launch.
         let now = ui.input(|i| i.time);
         if self.page != self.page_shown {
+            self.page_dir = if self.page as usize >= self.page_shown as usize {
+                1.0
+            } else {
+                -1.0
+            };
             self.page_shown = self.page;
             self.page_started = now;
         }
-        let progress = ((now - self.page_started) / 0.22).clamp(0.0, 1.0) as f32;
-        let eased = 1.0 - (1.0 - progress).powi(3);
+        let progress = ((now - self.page_started) / 0.5).clamp(0.0, 1.0) as f32;
+        // Ease-out quint: a fast start that settles softly.
+        let eased = 1.0 - (1.0 - progress).powi(5);
         if progress < 1.0 {
             ui.ctx().request_repaint();
         }
@@ -303,7 +481,7 @@ impl eframe::App for App {
         let mut profile = original.clone();
         let mut action = None;
         let page_frame = egui::Frame::new()
-            .fill(pal(ui).background)
+            .fill(Color32::TRANSPARENT)
             .inner_margin(egui::Margin {
                 left: 16,
                 right: 16,
@@ -314,13 +492,18 @@ impl eframe::App for App {
             .frame(page_frame)
             .show(ui, |ui| {
                 ui.set_opacity(eased);
-                ui.add_space((1.0 - eased) * 14.0);
-                match self.page {
-                    Page::Home => self.home_page(ui),
-                    Page::Designer => action = self.designer_page(ui, &mut profile),
-                    Page::Profiles => self.profiles_page(ui),
-                    Page::Settings => self.settings_page(ui),
-                }
+                // The page slides in from the side the tab sits on.
+                let shifted = ui
+                    .max_rect()
+                    .translate(egui::vec2(self.page_dir * 48.0 * (1.0 - eased), 0.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(shifted), |ui| {
+                    match self.page {
+                        Page::Home => self.home_page(ui),
+                        Page::Designer => action = self.designer_page(ui, &mut profile),
+                        Page::Profiles => self.profiles_page(ui),
+                        Page::Settings => self.settings_page(ui),
+                    }
+                });
             });
 
         if profile != original {

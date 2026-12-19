@@ -16,6 +16,21 @@ pub const PIXEL_SIZES: [i32; 4] = [16, 24, 32, 48];
 pub struct Profile {
     pub name: String,
     pub color: String,
+    /// One of `shapes::LINE_STYLES`. Empty in settings saved before styles existed.
+    #[serde(default)]
+    pub line_style: String,
+    pub arms: i32,
+    pub blur: i32,
+    /// Opening angle of a chevron, in degrees.
+    pub angle: i32,
+    /// Corner rounding of a chevron, 0 to 100.
+    pub roundness: i32,
+    pub text: String,
+    /// One of `shapes::DOT_STYLES`.
+    pub dot_style: String,
+    /// Empty means the same colour as the lines.
+    pub dot_color: String,
+    pub outline_color: String,
     pub image_path: String,
     pub cross: bool,
     pub dot: bool,
@@ -47,6 +62,15 @@ impl Default for Profile {
         Self {
             name: "Default".into(),
             color: "#00FF66".into(),
+            line_style: "Rectangle".into(),
+            arms: 4,
+            blur: 0,
+            angle: 60,
+            roundness: 0,
+            text: "+".into(),
+            dot_style: "Square".into(),
+            dot_color: String::new(),
+            outline_color: "#000000".into(),
             image_path: String::new(),
             cross: true,
             dot: false,
@@ -77,6 +101,10 @@ impl Profile {
     /// Forces every number into its slider range; files and share codes are untrusted.
     pub fn clamp(&mut self) {
         let limit = |v: &mut i32, lo, hi| *v = (*v).clamp(lo, hi);
+        limit(&mut self.arms, 1, 12);
+        limit(&mut self.blur, 0, 8);
+        limit(&mut self.angle, 10, 170);
+        limit(&mut self.roundness, 0, 100);
         limit(&mut self.length, 1, 100);
         limit(&mut self.thickness, 1, 20);
         limit(&mut self.gap, 0, 60);
@@ -90,6 +118,14 @@ impl Profile {
         limit(&mut self.offset_y, -500, 500);
         limit(&mut self.image_size, 8, 400);
         limit(&mut self.pixel_scale, 1, 4);
+        self.text = self.text.chars().take(4).collect();
+        if self.line_style.is_empty() {
+            self.line_style = if self.image_path.is_empty() {
+                "Rectangle".into()
+            } else {
+                "Image".into()
+            };
+        }
         // Snap to the nearest allowed grid size.
         self.pixel_size = *PIXEL_SIZES
             .iter()

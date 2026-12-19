@@ -1,11 +1,14 @@
 //! The designer page: a big zoomable canvas for shapes, and a pixel painter.
 
+use std::collections::HashMap;
+
 use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, Pos2, Rect, Sense, Stroke, vec2};
 
 use super::widgets::{Pal, card, check, color_picker, heading, pal, pill, segmented, slider};
 use super::{Action, App};
 use crate::profile::{PIXEL_SIZES, Profile, import_image};
 use crate::render::{self, Image, rasterize_to_grid};
+use crate::shapes::{DOT_STYLES, LINE_STYLES, LineStyle, line_style};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Bg {
@@ -42,7 +45,26 @@ impl Bg {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Lines,
+    Dot,
+    Outline,
+    Draw,
+}
+
+const TABS: [(Tab, &str); 4] = [
+    (Tab::Lines, "Lines"),
+    (Tab::Dot, "Center dot"),
+    (Tab::Outline, "Outline"),
+    (Tab::Draw, "Draw"),
+];
+
 pub struct State {
+    /// The shape tab last opened; the Draw tab follows the profile's pixel mode.
+    tab: Tab,
+    /// Small rendered pictures for the tabs and style tiles.
+    icons: HashMap<String, (Profile, egui::TextureHandle)>,
     zoom: f32,
     grid: bool,
     bg: Bg,
@@ -57,6 +79,8 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            tab: Tab::Lines,
+            icons: HashMap::new(),
             zoom: 10.0,
             grid: true,
             bg: Bg::Dark,
@@ -87,6 +111,14 @@ impl App {
         let (can_undo, can_redo) = (!self.history.undo.is_empty(), !self.history.redo.is_empty());
         let state = &mut self.designer;
 
+        egui::Panel::top("designer-tabs")
+            .show_separator_line(false)
+            .frame(egui::Frame::new().inner_margin(egui::Margin {
+                bottom: 12,
+                ..Default::default()
+            }))
+            .show(ui, |ui| tab_bar(state, ui, profile));
+
         let side = egui::Frame::new().inner_margin(egui::Margin {
             left: 16,
             ..Default::default()
@@ -103,9 +135,15 @@ impl App {
                         .show(ui, |ui| {
                             if profile.pixel_mode {
                                 pixel_controls(state, ui, profile);
-                            } else {
-                                shape_controls(ui, profile);
+                                return;
                             }
+                            match state.tab {
+                                Tab::Dot => dot_controls(state, ui, profile),
+                                Tab::Outline => outline_controls(ui, profile),
+                                Tab::Lines | Tab::Draw => line_controls(state, ui, profile),
+                            }
+                            position_controls(ui, profile);
+                            ui.add_space(8.0);
                         });
                 });
             });
@@ -133,14 +171,6 @@ fn toolbar(
 ) -> Option<Action> {
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
-        if let Some(mode) = segmented(
-            ui,
-            &[("Shapes", false), ("Pixels", true)],
-            profile.pixel_mode,
-        ) {
-            profile.pixel_mode = mode;
-        }
-        ui.add_space(12.0);
         if ui.add_enabled(can_undo, pill("Undo")).clicked() {
             action = Some(Action::Undo);
         }
@@ -211,24 +241,7 @@ fn canvas(state: &mut State, ui: &mut egui::Ui, profile: &mut Profile) {
         ui.weak("Left-drag paints, right-drag erases. Ctrl+Z undoes.");
     } else {
         shape_canvas(state, ui, rect, profile);
-        // Dragging on the canvas starts drawing: the shapes become pixels, which are then
-        // painted by the same code as Pixels mode. Undo brings the shapes back.
-        if response.dragged() {
-            let n = PIXEL_SIZES
-                .into_iter()
-                .find(|&s| s as usize >= render::render(profile).size)
-                .unwrap_or(48);
-            if profile.pixel_bytes().is_none() || profile.pixel_size != n {
-                profile.pixel_size = n;
-                let grid = rasterize_to_grid(profile, n as usize);
-                profile.set_pixel_bytes(&grid);
-            }
-            profile.pixel_mode = true;
-        }
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-        }
-        ui.weak("Drag on the canvas to draw. Ctrl+Z undoes.");
+        ui.weak("Ctrl+Z undoes.");
     }
 }
 
@@ -463,53 +476,341 @@ fn position_controls(ui: &mut egui::Ui, p: &mut Profile) {
     });
 }
 
-fn shape_controls(ui: &mut egui::Ui, p: &mut Profile) {
-    heading(ui, "Shape");
-    ui.horizontal_wrapped(|ui| {
-        check(ui, &mut p.cross, "Cross");
-        check(ui, &mut p.t_style, "T style");
-        check(ui, &mut p.dot, "Dot");
-        check(ui, &mut p.circle, "Circle");
-        check(ui, &mut p.outline, "Outline");
+/// The crosshair drawn by `p`, cached under `key` and scaled to fit `area`.
+fn icon(state: &mut State, ui: &egui::Ui, key: String, p: Profile, area: Rect) {
+    if state.icons.get(&key).is_none_or(|(shown, _)| *shown != p) {
+        let bitmap = render::render(&p);
+        let color = egui::ColorImage::from_rgba_premultiplied([bitmap.size; 2], &bitmap.pixels);
+        let texture = ui
+            .ctx()
+            .load_texture("icon", color, egui::TextureOptions::LINEAR);
+        state.icons.insert(key.clone(), (p, texture));
+    }
+    let Some((_, texture)) = state.icons.get(&key) else {
+        return;
+    };
+    let natural = texture.resolution_vec2();
+    let zoom = (area.width() / natural.x).min(2.0);
+    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    let shown = Rect::from_center_size(area.center(), natural * zoom);
+    ui.painter().image(texture.id(), shown, uv, Color32::WHITE);
+}
+
+fn tab_bar(state: &mut State, ui: &mut egui::Ui, p: &mut Profile) {
+    let colors = pal(ui);
+    let current = if p.pixel_mode { Tab::Draw } else { state.tab };
+    let gap = 8.0;
+    ui.spacing_mut().item_spacing.x = gap;
+    let width = (ui.available_width() - gap * 3.0) / 4.0;
+    ui.horizontal(|ui| {
+        for (tab, label) in TABS {
+            let (rect, response) = ui.allocate_exact_size(vec2(width, 56.0), Sense::click());
+            let on = tab == current;
+            let fill = if on || response.hovered() {
+                colors.surface
+            } else {
+                colors.card
+            };
+            ui.painter().rect_filled(rect, 14.0, fill);
+            if on {
+                let line = Rect::from_min_size(
+                    egui::pos2(rect.left() + 16.0, rect.bottom() - 3.0),
+                    vec2(rect.width() - 32.0, 3.0),
+                );
+                ui.painter().rect_filled(line, 2.0, colors.accent);
+            }
+            let tile = Rect::from_min_size(rect.min + vec2(12.0, 10.0), vec2(36.0, 36.0));
+            ui.painter()
+                .rect_filled(tile, 8.0, Color32::from_rgb(40, 44, 51));
+            let (preview, visible) = match tab {
+                Tab::Lines => (
+                    Profile {
+                        dot: false,
+                        circle: false,
+                        pixel_mode: false,
+                        ..p.clone()
+                    },
+                    p.cross,
+                ),
+                Tab::Dot => (
+                    Profile {
+                        cross: false,
+                        circle: false,
+                        dot: true,
+                        pixel_mode: false,
+                        ..p.clone()
+                    },
+                    p.dot,
+                ),
+                Tab::Outline => (
+                    Profile {
+                        pixel_mode: false,
+                        ..p.clone()
+                    },
+                    p.outline,
+                ),
+                Tab::Draw => (
+                    Profile {
+                        pixel_mode: true,
+                        ..p.clone()
+                    },
+                    p.pixel_bytes().is_some(),
+                ),
+            };
+            icon(state, ui, format!("tab-{label}"), preview, tile.shrink(4.0));
+            ui.painter().text(
+                egui::pos2(tile.right() + 10.0, rect.center().y - 9.0),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(14.0),
+                colors.ink,
+            );
+            let status = match (tab, visible) {
+                (Tab::Draw, true) => "Painted",
+                (Tab::Draw, false) => "Empty",
+                (_, true) => "Visible",
+                (_, false) => "Off",
+            };
+            ui.painter().text(
+                egui::pos2(tile.right() + 10.0, rect.center().y + 10.0),
+                egui::Align2::LEFT_CENTER,
+                status,
+                egui::FontId::proportional(12.0),
+                colors.muted,
+            );
+            if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                p.pixel_mode = tab == Tab::Draw;
+                if tab != Tab::Draw {
+                    state.tab = tab;
+                }
+            }
+        }
     });
+}
 
-    heading(ui, "Color");
-    color_picker(ui, &mut p.color);
+/// A square button showing a rendered sample, outlined when selected.
+fn style_tile(
+    state: &mut State,
+    ui: &mut egui::Ui,
+    label: &str,
+    on: bool,
+    sample: Option<Profile>,
+) -> bool {
+    let colors = pal(ui);
+    let (rect, response) = ui.allocate_exact_size(vec2(68.0, 68.0), Sense::click());
+    let fill = if response.hovered() {
+        colors.surface_hover
+    } else {
+        colors.surface
+    };
+    let stroke = if on {
+        Stroke::new(2.0, colors.accent)
+    } else {
+        Stroke::NONE
+    };
+    ui.painter()
+        .rect(rect, 10.0, fill, stroke, egui::StrokeKind::Inside);
+    let area = Rect::from_center_size(rect.center() - vec2(0.0, 8.0), vec2(38.0, 38.0));
+    ui.painter()
+        .rect_filled(area, 6.0, Color32::from_rgb(40, 44, 51));
+    match sample {
+        Some(sample) => icon(
+            state,
+            ui,
+            format!("style-{label}"),
+            sample,
+            area.shrink(2.0),
+        ),
+        // Images have no sample: draw a little picture frame.
+        None => {
+            let frame = area.shrink2(vec2(8.0, 11.0));
+            let white = Stroke::new(1.5, Color32::WHITE);
+            ui.painter()
+                .rect_stroke(frame, 2.0, white, egui::StrokeKind::Inside);
+            ui.painter().line(
+                vec![
+                    frame.left_bottom() + vec2(3.0, -3.0),
+                    frame.center(),
+                    frame.right_bottom() + vec2(-3.0, -3.0),
+                ],
+                white,
+            );
+        }
+    }
+    ui.painter().text(
+        egui::pos2(rect.center().x, rect.bottom() - 9.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(10.0),
+        colors.ink,
+    );
+    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
 
-    heading(ui, "Size");
-    slider(ui, "Length", &mut p.length, 1..=100);
-    slider(ui, "Thickness", &mut p.thickness, 1..=20);
-    slider(ui, "Gap", &mut p.gap, 0..=60);
-    // Dot and circle sliders only show while those shapes are on.
-    if p.dot {
-        slider(ui, "Dot size", &mut p.dot_size, 1..=30);
+fn sample() -> Profile {
+    Profile {
+        color: "#FFFFFF".into(),
+        outline: false,
+        length: 6,
+        thickness: 2,
+        gap: 4,
+        ..Default::default()
     }
-    if p.circle {
-        slider(ui, "Circle radius", &mut p.radius, 2..=150);
-        slider(ui, "Circle width", &mut p.circle_thickness, 1..=20);
+}
+
+fn line_controls(state: &mut State, ui: &mut egui::Ui, p: &mut Profile) {
+    heading(ui, "Appearance");
+    check(ui, &mut p.cross, "Show lines");
+    let style = line_style(p);
+    if style != LineStyle::Image {
+        color_picker(ui, &mut p.color);
     }
-    slider(ui, "Outline width", &mut p.outline_size, 1..=6);
+    ui.add_space(4.0);
+    egui::Grid::new("line-styles")
+        .spacing(vec2(6.0, 6.0))
+        .show(ui, |ui| {
+            for (i, (value, name, label)) in LINE_STYLES.into_iter().enumerate() {
+                let preview = (value != LineStyle::Image).then(|| {
+                    let mut s = Profile {
+                        line_style: name.into(),
+                        ..sample()
+                    };
+                    if matches!(value, LineStyle::ChevronIn | LineStyle::ChevronOut) {
+                        s.gap = 7;
+                        s.length = 5;
+                    }
+                    if value == LineStyle::Text {
+                        s.text = "A".into();
+                        s.length = 8;
+                    }
+                    s
+                });
+                if style_tile(state, ui, label, value == style, preview) {
+                    p.line_style = name.into();
+                    p.t_style = false;
+                    p.cross = true;
+                }
+                if i % 4 == 3 {
+                    ui.end_row();
+                }
+            }
+        });
+
+    let style = line_style(p);
+    let arms = !matches!(style, LineStyle::Text | LineStyle::Image);
+    if arms {
+        ui.horizontal(|ui| {
+            ui.label("Arms");
+            ui.add_space(62.0);
+            if ui.add(pill("-")).clicked() {
+                p.arms = (p.arms - 1).max(1);
+            }
+            ui.label(p.arms.to_string());
+            if ui.add(pill("+")).clicked() {
+                p.arms = (p.arms + 1).min(12);
+            }
+        });
+    }
+
+    heading(ui, "Line properties");
+    match style {
+        LineStyle::Image => {
+            ui.horizontal(|ui| {
+                if ui.add(pill("Choose PNG")).clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("PNG images", &["png"])
+                        .pick_file()
+                    && let Some(copy) = import_image(&path)
+                {
+                    p.image_path = copy;
+                }
+                if ui.add(pill("Remove image")).clicked() {
+                    p.image_path.clear();
+                }
+            });
+            slider(ui, "Image size", &mut p.image_size, 8..=400);
+        }
+        LineStyle::Text => {
+            ui.add(
+                egui::TextEdit::singleline(&mut p.text)
+                    .char_limit(4)
+                    .hint_text("Up to 4 characters")
+                    .background_color(pal(ui).surface)
+                    .desired_width(f32::INFINITY),
+            );
+            slider(ui, "Size", &mut p.length, 1..=100);
+        }
+        _ => {
+            slider(ui, "Length", &mut p.length, 1..=100);
+            slider(ui, "Thickness", &mut p.thickness, 1..=20);
+            slider(ui, "Gap", &mut p.gap, 0..=60);
+            if matches!(style, LineStyle::ChevronIn | LineStyle::ChevronOut) {
+                slider(ui, "Angle", &mut p.angle, 10..=170);
+                slider(ui, "Roundness", &mut p.roundness, 0..=100);
+            }
+        }
+    }
     slider(ui, "Rotation", &mut p.rotation, 0..=359);
+    slider(ui, "Blur", &mut p.blur, 0..=8);
     slider(ui, "Opacity %", &mut p.opacity, 5..=100);
 
-    position_controls(ui, p);
+    heading(ui, "Ring");
+    check(ui, &mut p.circle, "Show ring");
+    if p.circle {
+        slider(ui, "Radius", &mut p.radius, 2..=150);
+        slider(ui, "Width", &mut p.circle_thickness, 1..=20);
+    }
+}
 
-    heading(ui, "Custom image (replaces the shapes)");
-    ui.horizontal(|ui| {
-        if ui.add(pill("Choose PNG")).clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("PNG images", &["png"])
-                .pick_file()
-            && let Some(copy) = import_image(&path)
-        {
-            p.image_path = copy;
+fn dot_controls(state: &mut State, ui: &mut egui::Ui, p: &mut Profile) {
+    heading(ui, "Appearance");
+    check(ui, &mut p.dot, "Show center dot");
+    let mut same = p.dot_color.is_empty();
+    check(ui, &mut same, "Same color as lines");
+    if same {
+        p.dot_color.clear();
+    } else {
+        if p.dot_color.is_empty() {
+            p.dot_color = p.color.clone();
         }
-        if ui.add(pill("Remove image")).clicked() {
-            p.image_path.clear();
+        // An empty box while typing must not snap back to "same color".
+        color_picker(ui, &mut p.dot_color);
+        if p.dot_color.is_empty() {
+            p.dot_color = "#".into();
+        }
+    }
+    heading(ui, "Style");
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for name in DOT_STYLES {
+            let preview = Profile {
+                cross: false,
+                dot: true,
+                dot_size: 14,
+                dot_style: name.into(),
+                ..sample()
+            };
+            if style_tile(state, ui, name, p.dot_style == name, Some(preview)) {
+                p.dot_style = name.into();
+                p.dot = true;
+            }
         }
     });
-    slider(ui, "Image size", &mut p.image_size, 8..=400);
-    ui.add_space(8.0);
+    heading(ui, "Dot properties");
+    slider(ui, "Size", &mut p.dot_size, 1..=30);
+}
+
+fn outline_controls(ui: &mut egui::Ui, p: &mut Profile) {
+    heading(ui, "Appearance");
+    check(ui, &mut p.outline, "Show outline");
+    color_picker(ui, &mut p.outline_color);
+    ui.horizontal(|ui| {
+        if ui.add(pill("Black")).clicked() {
+            p.outline_color = "#000000".into();
+        }
+    });
+    heading(ui, "Outline properties");
+    slider(ui, "Width", &mut p.outline_size, 1..=6);
 }
 
 fn pixel_controls(state: &mut State, ui: &mut egui::Ui, p: &mut Profile) {
