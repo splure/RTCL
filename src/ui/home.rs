@@ -11,7 +11,7 @@ const MAX_LISTED: usize = 8;
 
 impl App {
     pub(super) fn home_page(&mut self, ui: &mut egui::Ui) {
-        let (profiles, selected, settings_view) = {
+        let (profiles, selected, settings_view, exclusive) = {
             let state = lock(&self.shared);
             let settings = &state.settings;
             (
@@ -21,12 +21,14 @@ impl App {
                     settings.hidden,
                     settings.toggle_key,
                     settings.next_key,
+                    settings.prev_key,
                     state.hotkey_ok,
                     settings.monitor.clone(),
                 ),
+                state.exclusive_fullscreen,
             )
         };
-        let (hidden, toggle_key, next_key, hotkey_ok, device) = settings_view;
+        let (hidden, toggle_key, next_key, prev_key, hotkey_ok, device) = settings_view;
         self.refresh_thumbs(ui.ctx(), &profiles);
         let colors = pal(ui);
 
@@ -60,6 +62,24 @@ impl App {
                                     .color(colors.ink),
                             );
                             ui.add_space(12.0);
+                            if exclusive {
+                                egui::Frame::new()
+                                    .stroke(Stroke::new(1.0, colors.danger))
+                                    .corner_radius(10)
+                                    .inner_margin(10)
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "A game is in exclusive fullscreen. Windows hides overlays there.",
+                                            )
+                                            .color(colors.danger),
+                                        );
+                                        ui.weak(
+                                            "Set the game's display mode to Borderless, Windowed Fullscreen or Windowed, then the crosshair shows again.",
+                                        );
+                                    });
+                                ui.add_space(10.0);
+                            }
 
                             let (rect, _) = ui.allocate_exact_size(
                                 vec2(ui.available_width(), 250.0),
@@ -125,6 +145,7 @@ impl App {
                                         ("Screen", screen, true),
                                         ("Show or hide", toggle_key.label(), hotkey_ok[0]),
                                         ("Next profile", next_key.label(), hotkey_ok[1]),
+                                        ("Previous profile", prev_key.label(), hotkey_ok[2]),
                                         (
                                             "Starts with Windows",
                                             if startup_on { "Yes" } else { "No" }.to_owned(),
@@ -141,7 +162,7 @@ impl App {
                             if !hotkey_ok.iter().all(|ok| *ok) {
                                 ui.label(
                                     egui::RichText::new(
-                                        "A hotkey is taken by another app. Change it in Settings.",
+                                        "A hotkey is taken by another app. Change it in Settings, where RTCL suggests a free one.",
                                     )
                                     .color(colors.danger),
                                 );

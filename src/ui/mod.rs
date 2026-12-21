@@ -50,11 +50,27 @@ struct History {
     stale: bool,
 }
 
+/// The app icon, also embedded in the exe by build.rs.
+fn window_icon() -> egui::IconData {
+    let decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!(
+        "../../assets/icon.png"
+    )));
+    let mut reader = decoder.read_info().expect("icon.png is valid");
+    let mut rgba = vec![0; reader.output_buffer_size().expect("icon size")];
+    let info = reader.next_frame(&mut rgba).expect("icon.png decodes");
+    egui::IconData {
+        rgba,
+        width: info.width,
+        height: info.height,
+    }
+}
+
 pub fn run(shared: Shared, start_hidden: bool) -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([980.0, 700.0])
         .with_min_inner_size([860.0, 580.0])
-        .with_decorations(false);
+        .with_decorations(false)
+        .with_icon(window_icon());
     if start_hidden {
         viewport = viewport.with_visible(false);
     }

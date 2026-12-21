@@ -4,15 +4,18 @@ use eframe::egui::{self, Event, Key};
 
 use super::App;
 use super::widgets::{card, check, display_font, heading, pal, pill, segmented};
-use crate::hotkey::Hotkey;
+use crate::hotkey::{self, Hotkey};
 use crate::overlay;
 use crate::profile::{Profile, Settings};
 use crate::{lock, startup};
 
 #[derive(Default)]
 pub struct State {
-    /// Which hotkey (0 = show/hide, 1 = next profile) is waiting for a key press.
+    /// Which hotkey (0 = show/hide, 1 = next, 2 = previous, 3 = hold to hide) is waiting
+    /// for a key press.
     capture: Option<usize>,
+    /// A free combination to offer for the hotkey that could not be registered.
+    suggestion: Option<(usize, Option<Hotkey>)>,
     confirm_reset: bool,
 }
 
@@ -23,6 +26,28 @@ fn row_label(ui: &mut egui::Ui, text: &str) {
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| ui.label(text),
     );
+}
+
+fn hotkey_at(settings: &Settings, index: usize) -> Option<Hotkey> {
+    match index {
+        0 => Some(settings.toggle_key),
+        1 => Some(settings.next_key),
+        2 => Some(settings.prev_key),
+        _ => settings.hold_key,
+    }
+}
+
+fn all_hotkeys(settings: &Settings) -> [Option<Hotkey>; 4] {
+    std::array::from_fn(|i| hotkey_at(settings, i))
+}
+
+fn default_hotkey(index: usize) -> Option<Hotkey> {
+    match index {
+        0 => Some(Hotkey::default_toggle()),
+        1 => Some(Hotkey::default_next()),
+        2 => Some(Hotkey::default_prev()),
+        _ => None,
+    }
 }
 
 const THEMES: [(&str, &str); 3] = [("Auto", "System"), ("Light", "Light"), ("Dark", "Dark")];
@@ -44,6 +69,9 @@ impl App {
                 heading(ui, "Hotkeys");
                 self.hotkey_row(ui, 0, "Show or hide the crosshair");
                 self.hotkey_row(ui, 1, "Switch to the next profile");
+                self.hotkey_row(ui, 2, "Switch to the previous profile");
+                self.hotkey_row(ui, 3, "Hide while held");
+                self.hotkey_options(ui);
 
                 heading(ui, "Startup");
                 self.startup_section(ui);
@@ -74,14 +102,13 @@ impl App {
     }
 
     fn hotkey_row(&mut self, ui: &mut egui::Ui, index: usize, label: &str) {
-        let (key, ok) = {
+        let (key, ok, all) = {
             let state = lock(&self.shared);
-            let key = if index == 0 {
-                state.settings.toggle_key
-            } else {
-                state.settings.next_key
-            };
-            (key, state.hotkey_ok[index])
+            (
+                hotkey_at(&state.settings, index),
+                state.hotkey_ok[index],
+                all_hotkeys(&state.settings),
+            )
         };
         let capturing = self.settings.capture == Some(index);
 
@@ -90,7 +117,7 @@ impl App {
             let text = if capturing {
                 "Press keys...".to_owned()
             } else {
-                key.label()
+                key.map_or_else(|| "Not set".to_owned(), |k| k.label())
             };
             if ui
                 .add(
@@ -102,13 +129,13 @@ impl App {
             {
                 self.settings.capture = if capturing { None } else { Some(index) };
             }
-            let default = if index == 0 {
-                Hotkey::default_toggle()
-            } else {
-                Hotkey::default_next()
-            };
-            if key != default && ui.add(pill("Reset")).clicked() {
-                self.set_hotkey(index, default);
+            let default = default_hotkey(index);
+            if key != default {
+                let reset = if default.is_some() { "Reset" } else { "Clear" };
+                if ui.add(pill(reset)).clicked() {
+                    self.set_hotkey(index, default);
+                    self.message.clear();
+                }
             }
         });
 
@@ -132,18 +159,14 @@ impl App {
                 }
                 match Hotkey::from_press(key, modifiers) {
                     Ok(hotkey) => {
-                        let other = {
-                            let state = lock(&self.shared);
-                            if index == 0 {
-                                state.settings.next_key
-                            } else {
-                                state.settings.toggle_key
-                            }
-                        };
-                        if hotkey == other {
-                            self.message = "Both actions can't share one hotkey.".into();
+                        let shared_with = all
+                            .iter()
+                            .enumerate()
+                            .any(|(i, other)| i != index && *other == Some(hotkey));
+                        if shared_with {
+                            self.message = "Two actions can't share one hotkey.".into();
                         } else {
-                            self.set_hotkey(index, hotkey);
+                            self.set_hotkey(index, Some(hotkey));
                             self.message.clear();
                         }
                         self.settings.capture = None;
@@ -153,25 +176,87 @@ impl App {
                 break;
             }
         } else if !ok {
-            ui.label(
-                egui::RichText::new(
-                    "Another app already uses this combination. Pick a different one.",
-                )
-                .color(pal(ui).danger),
-            );
+            self.hotkey_conflict(ui, index, &all);
         }
     }
 
-    fn set_hotkey(&mut self, index: usize, hotkey: Hotkey) {
+    /// Says a combination is taken and offers one that is free right now.
+    fn hotkey_conflict(&mut self, ui: &mut egui::Ui, index: usize, all: &[Option<Hotkey>; 4]) {
+        let danger = pal(ui).danger;
+        ui.label(
+            egui::RichText::new(
+                "Windows or another app already uses this combination, so it does nothing.",
+            )
+            .color(danger),
+        );
+        let cached = self.settings.suggestion.filter(|(i, _)| *i == index);
+        let (_, suggestion) = cached.unwrap_or_else(|| {
+            let taken: Vec<Hotkey> = all.iter().flatten().copied().collect();
+            let found = hotkey::suggest(&taken);
+            self.settings.suggestion = Some((index, found));
+            (index, found)
+        });
+        if let Some(found) = suggestion {
+            ui.horizontal(|ui| {
+                ui.weak("Free right now:");
+                if ui.add(pill(&format!("Use {}", found.label()))).clicked() {
+                    self.set_hotkey(index, Some(found));
+                }
+            });
+        } else {
+            ui.weak("No free suggestion found. Press a different combination.");
+        }
+    }
+
+    fn hotkey_options(&mut self, ui: &mut egui::Ui) {
+        let (mut jump, mut nudge, ok) = {
+            let state = lock(&self.shared);
+            (
+                state.settings.jump_keys,
+                state.settings.nudge_keys,
+                state.hotkey_ok,
+            )
+        };
+        let before = (jump, nudge);
+        check(ui, &mut jump, "Ctrl+Alt+1 to 9 jump to that profile");
+        if !ok[4] {
+            ui.label(
+                egui::RichText::new("Some of these are taken by another app.")
+                    .color(pal(ui).danger),
+            );
+        }
+        check(ui, &mut nudge, "Ctrl+Alt+arrows move the crosshair by one pixel");
+        if !ok[5] {
+            ui.label(
+                egui::RichText::new("Some of these are taken by another app.")
+                    .color(pal(ui).danger),
+            );
+        }
+        if (jump, nudge) != before {
+            {
+                let mut state = lock(&self.shared);
+                state.settings.jump_keys = jump;
+                state.settings.nudge_keys = nudge;
+                state.dirty = true;
+            }
+            self.overlay.reload_hotkeys();
+        }
+    }
+
+    fn set_hotkey(&mut self, index: usize, hotkey: Option<Hotkey>) {
         {
             let mut state = lock(&self.shared);
-            if index == 0 {
-                state.settings.toggle_key = hotkey;
-            } else {
-                state.settings.next_key = hotkey;
+            let settings = &mut state.settings;
+            match (index, hotkey) {
+                (0, Some(k)) => settings.toggle_key = k,
+                (1, Some(k)) => settings.next_key = k,
+                (2, Some(k)) => settings.prev_key = k,
+                (3, k) => settings.hold_key = k,
+                _ => {}
             }
             state.dirty = true;
         }
+        self.settings.suggestion = None;
         self.overlay.reload_hotkeys();
     }
 

@@ -29,6 +29,13 @@ impl Hotkey {
         }
     }
 
+    pub fn default_prev() -> Self {
+        Self {
+            mods: MOD_CONTROL | MOD_ALT,
+            vk: u32::from(b'Z'),
+        }
+    }
+
     pub fn is_valid(&self) -> bool {
         self.mods & !(MOD_ALT | MOD_CONTROL | MOD_SHIFT) == 0 && vk_name(self.vk).is_some()
     }
@@ -67,6 +74,38 @@ impl Hotkey {
         }
         Ok(Self { mods, vk })
     }
+}
+
+/// A combination that no other program has taken right now, for the "try this instead" hint.
+/// Each candidate is registered and released again at once.
+pub fn suggest(taken: &[Hotkey]) -> Option<Hotkey> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+    };
+    let letters = b"VBNMGHJKLQWERTYUIOP";
+    let candidates = letters
+        .iter()
+        .map(|&c| (MOD_CONTROL | MOD_ALT, u32::from(c)))
+        .chain((0x70..=0x7B).map(|f| (MOD_CONTROL | MOD_SHIFT, f)))
+        .chain((0x70..=0x7B).map(|f| (MOD_CONTROL | MOD_ALT, f)));
+    for (mods, vk) in candidates {
+        let key = Hotkey { mods, vk };
+        if taken.contains(&key) {
+            continue;
+        }
+        // SAFETY: a thread-level hotkey (no window) that is dropped again straight away.
+        let free = unsafe {
+            let ok = RegisterHotKey(std::ptr::null_mut(), 0x7F00, mods | MOD_NOREPEAT, vk) != 0;
+            if ok {
+                UnregisterHotKey(std::ptr::null_mut(), 0x7F00);
+            }
+            ok
+        };
+        if free {
+            return Some(key);
+        }
+    }
+    None
 }
 
 fn vk_for(key: Key) -> Option<u32> {

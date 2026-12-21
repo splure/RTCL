@@ -74,9 +74,11 @@ impl Image {
     }
 }
 
-/// One decoded image is kept, so dragging a slider never re-reads the file.
-type ImageCache = Mutex<Option<(String, Option<Arc<Image>>)>>;
-static CACHE: ImageCache = Mutex::new(None);
+/// A few decoded images are kept, so dragging a slider never re-reads a file and layers
+/// that each hold an image do not push each other out.
+type ImageCache = Mutex<Vec<(String, Option<Arc<Image>>)>>;
+static CACHE: ImageCache = Mutex::new(Vec::new());
+const IMAGE_CACHE_SIZE: usize = 6;
 
 fn image_for(p: &Profile) -> Option<Arc<Image>> {
     let key = if p.pixel_mode {
@@ -87,10 +89,11 @@ fn image_for(p: &Profile) -> Option<Arc<Image>> {
         p.image_path.clone()
     };
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((cached, image)) = cache.as_ref()
-        && *cached == key
-    {
-        return image.clone();
+    if let Some(at) = cache.iter().position(|(cached, _)| *cached == key) {
+        let entry = cache.remove(at);
+        let image = entry.1.clone();
+        cache.push(entry);
+        return image;
     }
     let image = if p.pixel_mode {
         let n = p.pixel_size as usize;
@@ -99,7 +102,10 @@ fn image_for(p: &Profile) -> Option<Arc<Image>> {
     } else {
         Image::load(&p.image_path).map(Arc::new)
     };
-    *cache = Some((key, image.clone()));
+    if cache.len() >= IMAGE_CACHE_SIZE {
+        cache.remove(0);
+    }
+    cache.push((key, image.clone()));
     image
 }
 
@@ -175,7 +181,76 @@ fn blur(pixels: &mut [u8], size: usize, radius: usize) {
     }
 }
 
+/// Draws the profile and every layer on top of it.
 pub fn render(p: &Profile) -> Bitmap {
+    let base = render_layer(p);
+    if p.layers.is_empty() {
+        return base;
+    }
+    let layers: Vec<(Bitmap, i32, i32)> = p
+        .layers
+        .iter()
+        .map(|l| (render_layer(l), l.offset_x, l.offset_y))
+        .collect();
+    let reach = |b: &Bitmap, dx: i32, dy: i32| b.size as i32 / 2 + dx.abs().max(dy.abs());
+    let half = layers
+        .iter()
+        .map(|(b, dx, dy)| reach(b, *dx, *dy))
+        .chain([reach(&base, 0, 0)])
+        .max()
+        .unwrap_or(2);
+    let size = (half * 2) as usize;
+    let mut pixels = vec![0u8; size * size * 4];
+    let layers = std::iter::once((base, 0, 0)).chain(layers);
+    for (bitmap, dx, dy) in layers {
+        let from = half - bitmap.size as i32 / 2;
+        for y in 0..bitmap.size {
+            for x in 0..bitmap.size {
+                let src = (y * bitmap.size + x) * 4;
+                let alpha = bitmap.pixels[src + 3];
+                if alpha == 0 {
+                    continue;
+                }
+                let (tx, ty) = (from + dx + x as i32, from + dy + y as i32);
+                let out = (ty as usize * size + tx as usize) * 4;
+                // Premultiplied "over": source plus what shows through it.
+                let keep = 255 - u32::from(alpha);
+                for c in 0..4 {
+                    let over = u32::from(bitmap.pixels[src + c])
+                        + (u32::from(pixels[out + c]) * keep + 127) / 255;
+                    pixels[out + c] = over.min(255) as u8;
+                }
+            }
+        }
+    }
+    Bitmap { size, pixels }
+}
+
+const BITMAP_CACHE_SIZE: usize = 8;
+type BitmapCache = Mutex<Vec<(Profile, Arc<Bitmap>)>>;
+static BITMAPS: BitmapCache = Mutex::new(Vec::new());
+
+/// Like `render`, but remembers the last few results, so toggling or cycling profiles with
+/// a hotkey never redraws a crosshair that was already drawn.
+pub fn render_cached(p: &Profile) -> Arc<Bitmap> {
+    let mut cache = BITMAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = cache.iter().position(|(cached, _)| cached == p) {
+        let entry = cache.remove(at);
+        let bitmap = entry.1.clone();
+        cache.push(entry);
+        return bitmap;
+    }
+    drop(cache);
+    let bitmap = Arc::new(render(p));
+    let mut cache = BITMAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= BITMAP_CACHE_SIZE {
+        cache.remove(0);
+    }
+    cache.push((p.clone(), bitmap.clone()));
+    bitmap
+}
+
+fn render_layer(p: &Profile) -> Bitmap {
     let image = image_for(p);
     if p.pixel_mode && image.is_none() {
         // Nothing painted yet.
@@ -300,6 +375,7 @@ pub fn render(p: &Profile) -> Bitmap {
 pub fn rasterize_to_grid(p: &Profile, n: usize) -> Vec<u8> {
     let shape = Profile {
         pixel_mode: false,
+        layers: Vec::new(),
         image_path: String::new(),
         opacity: 100,
         ..p.clone()
@@ -417,6 +493,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn layers_are_drawn_on_top_and_offset_from_the_centre() {
+        let dot = Profile {
+            cross: false,
+            dot: true,
+            dot_size: 2,
+            outline: false,
+            color: "#FF0000".into(),
+            ..Default::default()
+        };
+        let p = Profile {
+            layers: vec![Profile {
+                offset_x: 30,
+                offset_y: -20,
+                ..dot.clone()
+            }],
+            ..Default::default()
+        };
+        let bitmap = render(&p);
+        assert_eq!(bitmap.at(5, 0), GREEN, "the base is unchanged");
+        assert_eq!(bitmap.at(30, -20), [255, 0, 0, 255]);
+        assert_eq!(bitmap.at(0, 0), CLEAR);
+        // A layer on the same spot covers the base.
+        let covered = Profile {
+            layers: vec![Profile {
+                cross: true,
+                gap: 4,
+                length: 8,
+                outline: false,
+                color: "#0000FF".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(render(&covered).at(5, 0), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn cached_renders_match_fresh_ones() {
+        let p = Profile::default();
+        assert_eq!(render_cached(&p).pixels, render(&p).pixels);
+        assert!(Arc::ptr_eq(&render_cached(&p), &render_cached(&p)));
     }
 
     #[test]

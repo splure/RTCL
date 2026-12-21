@@ -6,7 +6,7 @@ use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, Pos2, Rect, Sense,
 
 use super::widgets::{Pal, card, check, color_picker, heading, pal, pill, segmented, slider};
 use super::{Action, App};
-use crate::profile::{PIXEL_SIZES, Profile, import_image};
+use crate::profile::{MAX_LAYERS, PIXEL_SIZES, Profile, import_image};
 use crate::render::{self, Image, rasterize_to_grid};
 use crate::shapes::{DOT_STYLES, LINE_STYLES, LineStyle, line_style};
 
@@ -74,6 +74,8 @@ pub struct State {
     mirror_y: bool,
     texture: Option<(Profile, egui::TextureHandle)>,
     last_cell: Option<(i32, i32)>,
+    /// The layer being edited: 0 is the base crosshair, n is `layers[n - 1]`.
+    layer: usize,
 }
 
 impl Default for State {
@@ -90,6 +92,7 @@ impl Default for State {
             mirror_y: true,
             texture: None,
             last_cell: None,
+            layer: 0,
         }
     }
 }
@@ -110,6 +113,7 @@ impl App {
         }
         let (can_undo, can_redo) = (!self.history.undo.is_empty(), !self.history.redo.is_empty());
         let state = &mut self.designer;
+        state.layer = state.layer.min(profile.layers.len());
 
         egui::Panel::top("designer-tabs")
             .show_separator_line(false)
@@ -117,7 +121,13 @@ impl App {
                 bottom: 12,
                 ..Default::default()
             }))
-            .show(ui, |ui| tab_bar(state, ui, profile));
+            .show(ui, |ui| {
+                layer_bar(state, ui, profile);
+                ui.add_space(8.0);
+                let layer = state.layer;
+                tab_bar(state, ui, layer_mut(profile, layer));
+            });
+        let layer = state.layer;
 
         let side = egui::Frame::new().inner_margin(egui::Margin {
             left: 16,
@@ -133,8 +143,9 @@ impl App {
                     egui::ScrollArea::vertical()
                         .auto_shrink(false)
                         .show(ui, |ui| {
+                            let profile = layer_mut(profile, layer);
                             if profile.pixel_mode {
-                                pixel_controls(state, ui, profile);
+                                pixel_controls(state, ui, profile, layer > 0);
                                 return;
                             }
                             match state.tab {
@@ -142,7 +153,7 @@ impl App {
                                 Tab::Outline => outline_controls(ui, profile),
                                 Tab::Lines | Tab::Draw => line_controls(state, ui, profile),
                             }
-                            position_controls(ui, profile);
+                            position_controls(ui, profile, layer > 0);
                             ui.add_space(8.0);
                         });
                 });
@@ -151,11 +162,12 @@ impl App {
             .frame(egui::Frame::new())
             .show(ui, |ui| {
                 card(ui, |ui| {
-                    if let Some(next) = toolbar(state, ui, profile, can_undo, can_redo) {
+                    let target = layer_mut(profile, layer);
+                    if let Some(next) = toolbar(state, ui, target, can_undo, can_redo) {
                         action = Some(next);
                     }
                     ui.add_space(6.0);
-                    canvas(state, ui, profile);
+                    canvas(state, ui, profile, layer);
                 });
             });
         action
@@ -225,7 +237,47 @@ fn pick_screenshot(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     Some(ctx.load_texture("screenshot", color, egui::TextureOptions::LINEAR))
 }
 
-fn canvas(state: &mut State, ui: &mut egui::Ui, profile: &mut Profile) {
+/// The profile itself for layer 0, otherwise one of its extra layers.
+fn layer_mut(profile: &mut Profile, layer: usize) -> &mut Profile {
+    if layer == 0 || layer > profile.layers.len() {
+        profile
+    } else {
+        &mut profile.layers[layer - 1]
+    }
+}
+
+/// Picks the layer to edit, and adds or removes layers.
+fn layer_bar(state: &mut State, ui: &mut egui::Ui, p: &mut Profile) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Layers");
+        for i in 0..=p.layers.len() {
+            let name = if i == 0 {
+                "Base".to_owned()
+            } else {
+                format!("Layer {}", i + 1)
+            };
+            if ui.add(pill(&name).selected(state.layer == i)).clicked() {
+                state.layer = i;
+            }
+        }
+        if p.layers.len() < MAX_LAYERS && ui.add(pill("Add layer")).clicked() {
+            p.layers.push(Profile {
+                name: "Layer".into(),
+                cross: false,
+                dot: true,
+                color: "#FFFFFF".into(),
+                ..Default::default()
+            });
+            state.layer = p.layers.len();
+        }
+        if state.layer > 0 && ui.add(pill("Remove this layer")).clicked() {
+            p.layers.remove(state.layer - 1);
+            state.layer -= 1;
+        }
+    });
+}
+
+fn canvas(state: &mut State, ui: &mut egui::Ui, whole: &mut Profile, layer: usize) {
     let colors = pal(ui);
     let hint_height = 24.0;
     let size = vec2(
@@ -236,11 +288,11 @@ fn canvas(state: &mut State, ui: &mut egui::Ui, profile: &mut Profile) {
     let painter = ui.painter_at(rect);
     paint_background(state, &painter, rect);
 
-    if profile.pixel_mode {
-        pixel_canvas(state, ui, &response, rect, profile, colors);
+    if layer_mut(whole, layer).pixel_mode {
+        pixel_canvas(state, ui, &response, rect, layer_mut(whole, layer), colors);
         ui.weak("Left-drag paints, right-drag erases. Ctrl+Z undoes.");
     } else {
-        shape_canvas(state, ui, rect, profile);
+        shape_canvas(state, ui, rect, whole);
         ui.weak("Ctrl+Z undoes.");
     }
 }
@@ -453,8 +505,15 @@ fn put(pixels: &mut [u8], n: usize, x: i32, y: i32, color: [u8; 4], mx: bool, my
     changed
 }
 
-fn position_controls(ui: &mut egui::Ui, p: &mut Profile) {
-    heading(ui, "Position (pixels from center)");
+fn position_controls(ui: &mut egui::Ui, p: &mut Profile, is_layer: bool) {
+    heading(
+        ui,
+        if is_layer {
+            "Position (pixels from the base crosshair)"
+        } else {
+            "Position (pixels from center)"
+        },
+    );
     slider(ui, "Horizontal", &mut p.offset_x, -500..=500);
     slider(ui, "Vertical", &mut p.offset_y, -500..=500);
     ui.horizontal_wrapped(|ui| {
@@ -498,6 +557,13 @@ fn icon(state: &mut State, ui: &egui::Ui, key: String, p: Profile, area: Rect) {
 
 fn tab_bar(state: &mut State, ui: &mut egui::Ui, p: &mut Profile) {
     let colors = pal(ui);
+    // Tab pictures show the layer being edited on its own.
+    let own = Profile {
+        layers: Vec::new(),
+        offset_x: 0,
+        offset_y: 0,
+        ..p.clone()
+    };
     let current = if p.pixel_mode { Tab::Draw } else { state.tab };
     let gap = 8.0;
     ui.spacing_mut().item_spacing.x = gap;
@@ -528,7 +594,7 @@ fn tab_bar(state: &mut State, ui: &mut egui::Ui, p: &mut Profile) {
                         dot: false,
                         circle: false,
                         pixel_mode: false,
-                        ..p.clone()
+                        ..own.clone()
                     },
                     p.cross,
                 ),
@@ -538,21 +604,21 @@ fn tab_bar(state: &mut State, ui: &mut egui::Ui, p: &mut Profile) {
                         circle: false,
                         dot: true,
                         pixel_mode: false,
-                        ..p.clone()
+                        ..own.clone()
                     },
                     p.dot,
                 ),
                 Tab::Outline => (
                     Profile {
                         pixel_mode: false,
-                        ..p.clone()
+                        ..own.clone()
                     },
                     p.outline,
                 ),
                 Tab::Draw => (
                     Profile {
                         pixel_mode: true,
-                        ..p.clone()
+                        ..own.clone()
                     },
                     p.pixel_bytes().is_some(),
                 ),
@@ -813,7 +879,7 @@ fn outline_controls(ui: &mut egui::Ui, p: &mut Profile) {
     slider(ui, "Width", &mut p.outline_size, 1..=6);
 }
 
-fn pixel_controls(state: &mut State, ui: &mut egui::Ui, p: &mut Profile) {
+fn pixel_controls(state: &mut State, ui: &mut egui::Ui, p: &mut Profile, is_layer: bool) {
     heading(ui, "Grid size");
     let sizes: Vec<(String, i32)> = PIXEL_SIZES.iter().map(|s| (s.to_string(), *s)).collect();
     let options: Vec<(&str, i32)> = sizes.iter().map(|(l, v)| (l.as_str(), *v)).collect();
@@ -882,7 +948,7 @@ fn pixel_controls(state: &mut State, ui: &mut egui::Ui, p: &mut Profile) {
     slider(ui, "Rotation", &mut p.rotation, 0..=359);
     slider(ui, "Opacity %", &mut p.opacity, 5..=100);
 
-    position_controls(ui, p);
+    position_controls(ui, p, is_layer);
     ui.add_space(8.0);
 }
 

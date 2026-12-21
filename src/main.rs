@@ -21,8 +21,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{MB_OK, MessageBoxW};
 pub struct State {
     pub settings: profile::Settings,
     pub dirty: bool,
-    /// Whether each global hotkey (show/hide, next profile) could be registered.
-    pub hotkey_ok: [bool; 2],
+    /// Whether each global hotkey could be registered: show/hide, next profile, previous
+    /// profile, hold to hide, jump keys and nudge keys.
+    pub hotkey_ok: [bool; 6],
+    /// True while the hold-to-hide key is down. Never saved.
+    pub temp_hidden: bool,
+    /// Windows reports a game in exclusive fullscreen, which hides every overlay.
+    pub exclusive_fullscreen: bool,
 }
 
 pub type Shared = Arc<Mutex<State>>;
@@ -56,7 +61,9 @@ fn main() -> eframe::Result {
     let shared: Shared = Arc::new(Mutex::new(State {
         settings: profile::Settings::load(),
         dirty: false,
-        hotkey_ok: [true, true],
+        hotkey_ok: [true; 6],
+        temp_hidden: false,
+        exclusive_fullscreen: false,
     }));
     let start_hidden = std::env::args().any(|a| a == "--hidden");
     ui::run(shared, start_hidden)

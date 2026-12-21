@@ -3,6 +3,7 @@
 
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
@@ -12,13 +13,16 @@ use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+    GetAsyncKeyState, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
+use windows_sys::Win32::UI::Shell::SHQueryUserNotificationState;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::hotkey::{MOD_ALT, MOD_CONTROL};
 use crate::profile::Profile;
-use crate::render::render;
+use crate::render::{render, render_cached};
 use crate::{Shared, lock, wide};
 
 pub const WM_REFRESH: u32 = WM_APP + 1;
@@ -26,8 +30,22 @@ const WM_TOGGLE: u32 = WM_APP + 2;
 const WM_SHOW_SETTINGS: u32 = WM_APP + 3;
 const WM_QUIT_APP: u32 = WM_APP + 4;
 const WM_HOTKEYS: u32 = WM_APP + 5;
-const HOTKEY_TOGGLE: i32 = 1;
-const HOTKEY_NEXT: i32 = 2;
+const WM_REASSERT: u32 = WM_APP + 6;
+const HOTKEY_TOGGLE: usize = 1;
+const HOTKEY_NEXT: usize = 2;
+const HOTKEY_PREV: usize = 3;
+const HOTKEY_HOLD: usize = 4;
+/// Ctrl+Alt+1 to 9.
+const HOTKEY_JUMP: usize = 10;
+/// Ctrl+Alt+Left, Right, Up, Down.
+const HOTKEY_NUDGE: usize = 20;
+const NUDGE_KEYS: [(u32, i32, i32); 4] = [(0x25, -1, 0), (0x27, 1, 0), (0x26, 0, -1), (0x28, 0, 1)];
+const TIMER_HOUSEKEEPING: usize = 1;
+const TIMER_HOLD: usize = 2;
+/// QUNS_RUNNING_D3D_FULL_SCREEN: a game owns the screen in exclusive mode.
+const EXCLUSIVE_FULLSCREEN: i32 = 3;
+/// The overlay window, for the foreground event callback that has no other way to find it.
+static OVERLAY_WINDOW: AtomicIsize = AtomicIsize::new(0);
 
 pub struct Monitor {
     pub device: String,
@@ -102,17 +120,152 @@ impl Overlay {
     }
 }
 
-/// Registers both hotkeys from the settings and records which ones worked.
+/// Registers every hotkey from the settings and records which groups worked.
 fn register_hotkeys(hwnd: HWND, shared: &Shared) {
     let mut state = lock(shared);
-    let keys = [state.settings.toggle_key, state.settings.next_key];
-    for (i, key) in keys.iter().enumerate() {
-        let id = i as i32 + 1;
+    let settings = &state.settings;
+    let mut wanted: Vec<(usize, Option<crate::hotkey::Hotkey>)> = vec![
+        (HOTKEY_TOGGLE, Some(settings.toggle_key)),
+        (HOTKEY_NEXT, Some(settings.next_key)),
+        (HOTKEY_PREV, Some(settings.prev_key)),
+        (HOTKEY_HOLD, settings.hold_key),
+    ];
+    let group = |on: bool, first: usize, keys: &[u32]| -> Vec<(usize, Option<crate::hotkey::Hotkey>)> {
+        keys.iter()
+            .enumerate()
+            .map(|(n, vk)| {
+                let key = crate::hotkey::Hotkey {
+                    mods: MOD_CONTROL | MOD_ALT,
+                    vk: *vk,
+                };
+                (first + n, on.then_some(key))
+            })
+            .collect()
+    };
+    let jump = group(settings.jump_keys, HOTKEY_JUMP, &(0x31..=0x39).collect::<Vec<_>>());
+    let nudge = group(
+        settings.nudge_keys,
+        HOTKEY_NUDGE,
+        &NUDGE_KEYS.map(|k| k.0),
+    );
+    wanted.extend(jump);
+    wanted.extend(nudge);
+
+    let mut ok = [true; 6];
+    for (id, key) in wanted {
         // SAFETY: our own window; unregistering an id that is not registered is harmless.
-        state.hotkey_ok[i] = unsafe {
-            UnregisterHotKey(hwnd, id);
-            RegisterHotKey(hwnd, id, key.mods | MOD_NOREPEAT, key.vk) != 0
+        let registered = unsafe {
+            UnregisterHotKey(hwnd, id as i32);
+            key.is_none_or(|k| RegisterHotKey(hwnd, id as i32, k.mods | MOD_NOREPEAT, k.vk) != 0)
         };
+        let slot = match id {
+            HOTKEY_TOGGLE..=HOTKEY_HOLD => id - 1,
+            HOTKEY_JUMP.. if id < HOTKEY_NUDGE => 4,
+            _ => 5,
+        };
+        ok[slot] &= registered;
+    }
+    state.hotkey_ok = ok;
+}
+
+/// Runs the action behind a hotkey. Returns true if the picture has to be redrawn.
+fn on_hotkey(hwnd: HWND, shared: &Shared, id: usize) -> bool {
+    let mut state = lock(shared);
+    match id {
+        HOTKEY_TOGGLE => state.settings.hidden = !state.settings.hidden,
+        HOTKEY_NEXT | HOTKEY_PREV => {
+            let count = state.settings.profiles.len();
+            let step = if id == HOTKEY_NEXT { 1 } else { count - 1 };
+            state.settings.selected = (state.settings.selected + step) % count;
+        }
+        HOTKEY_HOLD => {
+            if state.temp_hidden {
+                return false;
+            }
+            state.temp_hidden = true;
+            // SAFETY: our own window; the timer watches for the key being let go.
+            unsafe { SetTimer(hwnd, TIMER_HOLD, 30, None) };
+            return true;
+        }
+        HOTKEY_JUMP..HOTKEY_NUDGE => {
+            let wanted = id - HOTKEY_JUMP;
+            if wanted >= state.settings.profiles.len() || wanted == state.settings.selected {
+                return false;
+            }
+            state.settings.selected = wanted;
+        }
+        _ => {
+            let Some(&(_, dx, dy)) = NUDGE_KEYS.get(id.wrapping_sub(HOTKEY_NUDGE)) else {
+                return false;
+            };
+            let at = state.settings.selected;
+            let profile = &mut state.settings.profiles[at];
+            profile.offset_x = (profile.offset_x + dx).clamp(-500, 500);
+            profile.offset_y = (profile.offset_y + dy).clamp(-500, 500);
+        }
+    }
+    state.dirty = true;
+    true
+}
+
+/// Ends hold-to-hide once its key is up. Returns true if the crosshair came back.
+fn check_hold(hwnd: HWND, shared: &Shared) -> bool {
+    let mut state = lock(shared);
+    let Some(key) = state.settings.hold_key else {
+        state.temp_hidden = false;
+        // SAFETY: our own window and timer.
+        unsafe { KillTimer(hwnd, TIMER_HOLD) };
+        return true;
+    };
+    // SAFETY: reads the state of the one key the user chose as the hold hotkey.
+    let down = unsafe { GetAsyncKeyState(key.vk as i32) } as u16 & 0x8000 != 0;
+    if down {
+        return false;
+    }
+    state.temp_hidden = false;
+    // SAFETY: our own window and timer.
+    unsafe { KillTimer(hwnd, TIMER_HOLD) };
+    true
+}
+
+/// Asks Windows whether a game is in exclusive fullscreen. This is a shell status that
+/// does not look at any game window or process.
+fn exclusive_fullscreen() -> bool {
+    let mut status = 0;
+    // SAFETY: plain query with a valid out pointer.
+    unsafe { SHQueryUserNotificationState(&mut status) >= 0 && status == EXCLUSIVE_FULLSCREEN }
+}
+
+/// Windows calls this when another window comes to the front. It only posts a message to
+/// our own window, so the overlay goes back on top.
+unsafe extern "system" fn on_foreground(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _window: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let overlay = OVERLAY_WINDOW.load(Ordering::Relaxed);
+    if overlay != 0 {
+        // SAFETY: posting to a window handle is safe from any thread.
+        unsafe { PostMessageW(overlay as HWND, WM_REASSERT, 0, 0) };
+    }
+}
+
+fn raise(hwnd: HWND) {
+    // SAFETY: our own window.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -160,22 +313,33 @@ fn run(shared: Shared, ctx: egui::Context, settings_window: HWND, ready: mpsc::S
 
         register_hotkeys(hwnd, &shared);
         let tray = build_tray(hwnd);
-        SetTimer(hwnd, 1, 1000, None);
+        OVERLAY_WINDOW.store(hwnd as isize, Ordering::Relaxed);
+        // Out of context: Windows calls us back on this thread, nothing is injected anywhere.
+        let hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(on_foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        SetTimer(hwnd, TIMER_HOUSEKEEPING, 1000, None);
         let _ = ready.send(Overlay {
             hwnd: hwnd as isize,
         });
         draw(hwnd, &shared);
 
+        let mut ticks = 0u32;
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             let command = match msg.message {
-                WM_HOTKEY if msg.wParam == HOTKEY_TOGGLE as WPARAM => WM_TOGGLE,
-                WM_HOTKEY if msg.wParam == HOTKEY_NEXT as WPARAM => {
-                    let mut state = lock(&shared);
-                    state.settings.selected =
-                        (state.settings.selected + 1) % state.settings.profiles.len();
-                    state.dirty = true;
-                    WM_REFRESH
+                WM_HOTKEY => {
+                    if on_hotkey(hwnd, &shared, msg.wParam) {
+                        WM_REFRESH
+                    } else {
+                        continue;
+                    }
                 }
                 other => other,
             };
@@ -203,19 +367,34 @@ fn run(shared: Shared, ctx: egui::Context, settings_window: HWND, ready: mpsc::S
                     SetForegroundWindow(settings_window);
                     ctx.request_repaint();
                 }
+                WM_REASSERT if msg.hwnd == hwnd => raise(hwnd),
                 WM_QUIT_APP if msg.hwnd == hwnd => break,
+                WM_TIMER if msg.hwnd == hwnd && msg.wParam == TIMER_HOLD => {
+                    if check_hold(hwnd, &shared) {
+                        draw(hwnd, &shared);
+                        ctx.request_repaint();
+                    }
+                }
                 WM_TIMER if msg.hwnd == hwnd => {
-                    // Games and other topmost windows can push us down; put ourselves back.
-                    SetWindowPos(
-                        hwnd,
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
+                    ticks = ticks.wrapping_add(1);
+                    // The foreground hook does the real work; this only catches a missed event.
+                    if ticks % 10 == 0 {
+                        raise(hwnd);
+                    }
+                    let exclusive = exclusive_fullscreen();
                     let mut state = lock(&shared);
+                    if state.exclusive_fullscreen != exclusive {
+                        state.exclusive_fullscreen = exclusive;
+                        if let Some(tray) = &tray {
+                            let text = if exclusive {
+                                "RTCL: a game is in exclusive fullscreen, so the crosshair may be hidden. Switch the game to borderless."
+                            } else {
+                                "RTCL"
+                            };
+                            let _ = tray.set_tooltip(Some(text));
+                        }
+                        ctx.request_repaint();
+                    }
                     if std::mem::take(&mut state.dirty) {
                         state.settings.save();
                     }
@@ -227,6 +406,9 @@ fn run(shared: Shared, ctx: egui::Context, settings_window: HWND, ready: mpsc::S
             }
         }
 
+        if !hook.is_null() {
+            UnhookWinEvent(hook);
+        }
         lock(&shared).settings.save();
         drop(tray); // removes the icon before the process ends
         std::process::exit(0);
@@ -288,7 +470,7 @@ fn draw(hwnd: HWND, shared: &Shared) {
         (
             state.settings.current().clone(),
             state.settings.monitor.clone(),
-            !state.settings.hidden,
+            !(state.settings.hidden || state.temp_hidden),
         )
     };
     // SAFETY: GDI objects are created, used and released within this function.
@@ -301,7 +483,7 @@ fn draw(hwnd: HWND, shared: &Shared) {
         let Some(monitor) = pick(&all, &device) else {
             return;
         };
-        let bitmap = render(&profile);
+        let bitmap = render_cached(&profile);
         let size = bitmap.size as i32;
 
         let screen = GetDC(null_mut());

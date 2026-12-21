@@ -4,7 +4,7 @@ use eframe::egui::{self, Color32, Sense, Stroke, vec2};
 
 use super::App;
 use super::widgets::{card, display_font, heading, pal, pill};
-use crate::profile::{Profile, presets};
+use crate::profile::{Profile, export_pack, import_pack, presets};
 use crate::{lock, render};
 
 #[derive(Default)]
@@ -12,6 +12,12 @@ pub struct State {
     thumbs: Vec<Option<(Profile, egui::TextureHandle)>>,
     /// The profile whose Delete button is waiting for a second click.
     confirm: Option<usize>,
+    /// A share code found on the clipboard, with the text it came from.
+    clip: Option<(String, Profile)>,
+    /// Clipboard text the user turned down, so the offer does not come back.
+    dismissed: String,
+    /// When the clipboard was last read (egui time, seconds).
+    clip_checked: f64,
 }
 
 enum Op {
@@ -22,6 +28,10 @@ enum Op {
     Share(usize),
     Add(Box<Profile>),
     Paste,
+    AddClip,
+    DismissClip,
+    ExportAll,
+    ImportFile,
 }
 
 const CARD_WIDTH: f32 = 168.0;
@@ -75,6 +85,7 @@ impl App {
             (state.settings.profiles.clone(), state.settings.selected)
         };
         self.refresh_thumbs(ui.ctx(), &profiles);
+        self.watch_clipboard(ui);
         let mut ops = Vec::new();
 
         card(ui, |ui| {
@@ -90,6 +101,24 @@ impl App {
                         ui.label(egui::RichText::new(&self.message).color(pal(ui).accent));
                     }
                     ui.add_space(10.0);
+                    if let Some((_, found)) = &self.profiles.clip {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "The clipboard holds a crosshair code: \"{}\".",
+                                    found.name
+                                ))
+                                .color(pal(ui).accent),
+                            );
+                            if ui.add(pill("Add it")).clicked() {
+                                ops.push(Op::AddClip);
+                            }
+                            if ui.add(pill("Not now")).clicked() {
+                                ops.push(Op::DismissClip);
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
 
                     // Fixed-size cards in rows; a wrapping layout would stretch them.
                     let gap = 14.0;
@@ -122,9 +151,20 @@ impl App {
                         }
                     });
                     ui.add_space(6.0);
-                    if ui.add(pill("Paste a code from the clipboard")).clicked() {
-                        ops.push(Op::Paste);
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(pill("Paste a code from the clipboard")).clicked() {
+                            ops.push(Op::Paste);
+                        }
+                        if ui.add(pill("Import a file")).clicked() {
+                            ops.push(Op::ImportFile);
+                        }
+                        if ui.add(pill("Export all to a file")).clicked() {
+                            ops.push(Op::ExportAll);
+                        }
+                    });
+                    ui.weak(
+                        "A file holds every profile, with layers. Import also reads a text file with one code per line.",
+                    );
                 });
         });
 
@@ -254,16 +294,65 @@ impl App {
                     }
                 }
                 Op::Share(i) => {
-                    ctx.copy_text(profiles[i].to_share_code());
+                    let code = profiles[i].to_share_code();
+                    // Our own code on the clipboard is not news.
+                    self.profiles.dismissed = code.clone();
+                    ctx.copy_text(code);
                     self.message = format!(
                         "Code for \"{}\" copied. Send it to a friend.",
                         profiles[i].name
                     );
                 }
+                Op::AddClip => {
+                    if let Some((text, found)) = self.profiles.clip.take() {
+                        self.profiles.dismissed = text;
+                        self.push_profile(found);
+                        self.message = "Profile added from the clipboard.".into();
+                    }
+                }
+                Op::DismissClip => {
+                    if let Some((text, _)) = self.profiles.clip.take() {
+                        self.profiles.dismissed = text;
+                    }
+                }
+                Op::ExportAll => {
+                    let file = rfd::FileDialog::new()
+                        .add_filter("RTCL profiles", &["json"])
+                        .set_file_name("rtcl-profiles.json")
+                        .save_file();
+                    if let Some(path) = file {
+                        self.message = match std::fs::write(&path, export_pack(profiles)) {
+                            Ok(()) => format!("Saved {} profiles.", profiles.len()),
+                            Err(_) => "Could not write that file.".into(),
+                        };
+                    }
+                }
+                Op::ImportFile => {
+                    let file = rfd::FileDialog::new()
+                        .add_filter("RTCL profiles", &["json", "txt"])
+                        .pick_file();
+                    if let Some(path) = file {
+                        let found = std::fs::read_to_string(&path)
+                            .ok()
+                            .and_then(|text| import_pack(&text));
+                        match found {
+                            Some(list) => {
+                                let count = list.len();
+                                for profile in list {
+                                    self.push_profile(profile);
+                                }
+                                self.message = format!("Imported {count} profiles.");
+                            }
+                            None => self.message = "That file holds no RTCL profiles.".into(),
+                        }
+                    }
+                }
                 Op::Paste => {
                     let text = arboard::Clipboard::new()
                         .and_then(|mut c| c.get_text())
                         .unwrap_or_default();
+                    self.profiles.clip = None;
+                    self.profiles.dismissed = text.clone();
                     match Profile::from_share_code(&text) {
                         Some(profile) => {
                             self.push_profile(profile);
@@ -274,6 +363,28 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Looks at the clipboard about once a second while this page is open and remembers a
+    /// share code it finds.
+    fn watch_clipboard(&mut self, ui: &egui::Ui) {
+        let now = ui.input(|i| i.time);
+        if now - self.profiles.clip_checked < 1.0 {
+            return;
+        }
+        self.profiles.clip_checked = now;
+        let text = arboard::Clipboard::new()
+            .and_then(|mut c| c.get_text())
+            .unwrap_or_default();
+        let known = self.profiles.clip.as_ref().map(|(t, _)| t.as_str());
+        if known == Some(text.as_str()) {
+            return;
+        }
+        self.profiles.clip = if text == self.profiles.dismissed {
+            None
+        } else {
+            Profile::from_share_code(&text).map(|p| (text, p))
+        };
     }
 
     fn push_profile(&mut self, profile: Profile) {
