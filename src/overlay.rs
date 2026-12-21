@@ -36,11 +36,13 @@ const HOTKEY_NEXT: usize = 2;
 const HOTKEY_PREV: usize = 3;
 const HOTKEY_HOLD: usize = 4;
 /// Ctrl+Alt+1 to 9.
+const HOTKEY_PROFILE: usize = 100;
 const HOTKEY_JUMP: usize = 10;
 /// Ctrl+Alt+Left, Right, Up, Down.
 const HOTKEY_NUDGE: usize = 20;
 const NUDGE_KEYS: [(u32, i32, i32); 4] = [(0x25, -1, 0), (0x27, 1, 0), (0x26, 0, -1), (0x28, 0, 1)];
 const TIMER_HOUSEKEEPING: usize = 1;
+const TIMER_EFFECTS: usize = 3;
 const TIMER_HOLD: usize = 2;
 /// QUNS_RUNNING_D3D_FULL_SCREEN: a game owns the screen in exclusive mode.
 const EXCLUSIVE_FULLSCREEN: i32 = 3;
@@ -130,34 +132,56 @@ fn register_hotkeys(hwnd: HWND, shared: &Shared) {
         (HOTKEY_PREV, Some(settings.prev_key)),
         (HOTKEY_HOLD, settings.hold_key),
     ];
-    let group = |on: bool, first: usize, keys: &[u32]| -> Vec<(usize, Option<crate::hotkey::Hotkey>)> {
-        keys.iter()
-            .enumerate()
-            .map(|(n, vk)| {
-                let key = crate::hotkey::Hotkey {
-                    mods: MOD_CONTROL | MOD_ALT,
-                    vk: *vk,
-                };
-                (first + n, on.then_some(key))
-            })
-            .collect()
-    };
-    let jump = group(settings.jump_keys, HOTKEY_JUMP, &(0x31..=0x39).collect::<Vec<_>>());
-    let nudge = group(
-        settings.nudge_keys,
-        HOTKEY_NUDGE,
-        &NUDGE_KEYS.map(|k| k.0),
+    let group =
+        |on: bool, first: usize, keys: &[u32]| -> Vec<(usize, Option<crate::hotkey::Hotkey>)> {
+            keys.iter()
+                .enumerate()
+                .map(|(n, vk)| {
+                    let key = crate::hotkey::Hotkey {
+                        mods: MOD_CONTROL | MOD_ALT,
+                        vk: *vk,
+                    };
+                    (first + n, on.then_some(key))
+                })
+                .collect()
+        };
+    let jump = group(
+        settings.jump_keys,
+        HOTKEY_JUMP,
+        &(0x31..=0x39).collect::<Vec<_>>(),
     );
+    let nudge = group(settings.nudge_keys, HOTKEY_NUDGE, &NUDGE_KEYS.map(|k| k.0));
     wanted.extend(jump);
     wanted.extend(nudge);
 
+    let mut status = vec![true; settings.profiles.len()];
+    for (i, p) in settings.profiles.iter().enumerate() {
+        if p.shortcut.is_some() {
+            if i < 0xbfff - HOTKEY_PROFILE {
+                wanted.push((HOTKEY_PROFILE + i, p.shortcut));
+            } else {
+                status[i] = false;
+            }
+        }
+    }
+    // Remove old bindings before reassigning IDs after a deletion or swap.
+    for id in (1..=4).chain(10..=23).chain(
+        HOTKEY_PROFILE..HOTKEY_PROFILE + state.shortcut_status.len().min(0xbfff - HOTKEY_PROFILE),
+    ) {
+        unsafe {
+            UnregisterHotKey(hwnd, id as i32);
+        }
+    }
     let mut ok = [true; 6];
     for (id, key) in wanted {
         // SAFETY: our own window; unregistering an id that is not registered is harmless.
         let registered = unsafe {
-            UnregisterHotKey(hwnd, id as i32);
             key.is_none_or(|k| RegisterHotKey(hwnd, id as i32, k.mods | MOD_NOREPEAT, k.vk) != 0)
         };
+        if id >= HOTKEY_PROFILE {
+            status[id - HOTKEY_PROFILE] = registered;
+            continue;
+        }
         let slot = match id {
             HOTKEY_TOGGLE..=HOTKEY_HOLD => id - 1,
             HOTKEY_JUMP.. if id < HOTKEY_NUDGE => 4,
@@ -165,6 +189,7 @@ fn register_hotkeys(hwnd: HWND, shared: &Shared) {
         };
         ok[slot] &= registered;
     }
+    state.shortcut_status = status;
     state.hotkey_ok = ok;
 }
 
@@ -187,8 +212,13 @@ fn on_hotkey(hwnd: HWND, shared: &Shared, id: usize) -> bool {
             unsafe { SetTimer(hwnd, TIMER_HOLD, 30, None) };
             return true;
         }
-        HOTKEY_JUMP..HOTKEY_NUDGE => {
-            let wanted = id - HOTKEY_JUMP;
+        HOTKEY_JUMP..HOTKEY_NUDGE | HOTKEY_PROFILE.. => {
+            let wanted = id
+                - if id >= HOTKEY_PROFILE {
+                    HOTKEY_PROFILE
+                } else {
+                    HOTKEY_JUMP
+                };
             if wanted >= state.settings.profiles.len() || wanted == state.settings.selected {
                 return false;
             }
@@ -198,7 +228,11 @@ fn on_hotkey(hwnd: HWND, shared: &Shared, id: usize) -> bool {
             let Some(&(_, dx, dy)) = NUDGE_KEYS.get(id.wrapping_sub(HOTKEY_NUDGE)) else {
                 return false;
             };
-            let at = state.settings.selected;
+            let at = state
+                .effects
+                .index
+                .filter(|&i| i < state.settings.profiles.len())
+                .unwrap_or(state.settings.selected);
             let profile = &mut state.settings.profiles[at];
             profile.offset_x = (profile.offset_x + dx).clamp(-500, 500);
             profile.offset_y = (profile.offset_y + dy).clamp(-500, 500);
@@ -328,6 +362,35 @@ fn run(shared: Shared, ctx: egui::Context, settings_window: HWND, ready: mpsc::S
         let _ = ready.send(Overlay {
             hwnd: hwnd as isize,
         });
+        let mut runtime = crate::behavior::Runtime::default();
+        let mut period = 0;
+        let mut options = crate::behavior::Options::default();
+        let mut update = |runtime: &mut crate::behavior::Runtime, reset: bool| {
+            let mut state = lock(&shared);
+            if reset {
+                let next = crate::behavior::interval(&state.settings);
+                if next != period || options != state.settings.behavior {
+                    options = state.settings.behavior.clone();
+                    KillTimer(hwnd, TIMER_EFFECTS);
+                    if next != 0 {
+                        SetTimer(hwnd, TIMER_EFFECTS, next, None);
+                    }
+                    period = next;
+                    *runtime = Default::default();
+                }
+            }
+            let effects = if period == 0 {
+                Default::default()
+            } else {
+                runtime.sample(&state.settings)
+            };
+            if effects == state.effects {
+                return false;
+            }
+            state.effects = effects;
+            true
+        };
+        update(&mut runtime, true);
         draw(hwnd, &shared);
 
         let mut ticks = 0u32;
@@ -344,7 +407,13 @@ fn run(shared: Shared, ctx: egui::Context, settings_window: HWND, ready: mpsc::S
                 other => other,
             };
             match command {
+                WM_TIMER if msg.hwnd == hwnd && msg.wParam == TIMER_EFFECTS => {
+                    if update(&mut runtime, false) {
+                        draw(hwnd, &shared);
+                    }
+                }
                 WM_REFRESH if msg.hwnd == hwnd => {
+                    update(&mut runtime, true);
                     draw(hwnd, &shared);
                     ctx.request_repaint();
                 }
@@ -378,7 +447,7 @@ fn run(shared: Shared, ctx: egui::Context, settings_window: HWND, ready: mpsc::S
                 WM_TIMER if msg.hwnd == hwnd => {
                     ticks = ticks.wrapping_add(1);
                     // The foreground hook does the real work; this only catches a missed event.
-                    if ticks % 10 == 0 {
+                    if ticks.is_multiple_of(10) {
                         raise(hwnd);
                     }
                     let exclusive = exclusive_fullscreen();
@@ -395,8 +464,11 @@ fn run(shared: Shared, ctx: egui::Context, settings_window: HWND, ready: mpsc::S
                         }
                         ctx.request_repaint();
                     }
-                    if std::mem::take(&mut state.dirty) {
-                        state.settings.save();
+                    let retry = state.save_error.is_some();
+                    drop(state);
+                    crate::persist(&shared, false);
+                    if retry || lock(&shared).save_error.is_some() {
+                        ctx.request_repaint();
                     }
                 }
                 _ => {
@@ -409,7 +481,7 @@ fn run(shared: Shared, ctx: egui::Context, settings_window: HWND, ready: mpsc::S
         if !hook.is_null() {
             UnhookWinEvent(hook);
         }
-        lock(&shared).settings.save();
+        crate::persist(&shared, true);
         drop(tray); // removes the icon before the process ends
         std::process::exit(0);
     }
@@ -465,12 +537,19 @@ fn build_tray(hwnd: HWND) -> Option<tray_icon::TrayIcon> {
 
 /// Renders the current profile and places it on the monitor in physical pixels.
 fn draw(hwnd: HWND, shared: &Shared) {
-    let (profile, device, visible) = {
+    let (mut profile, device, visible, effects, behavior) = {
         let state = lock(shared);
         (
-            state.settings.current().clone(),
+            state
+                .effects
+                .index
+                .and_then(|i| state.settings.profiles.get(i))
+                .unwrap_or_else(|| state.settings.current())
+                .clone(),
             state.settings.monitor.clone(),
-            !(state.settings.hidden || state.temp_hidden),
+            !(state.settings.hidden || state.temp_hidden || state.effects.hidden),
+            state.effects.clone(),
+            state.settings.behavior.clone(),
         )
     };
     // SAFETY: GDI objects are created, used and released within this function.
@@ -483,6 +562,12 @@ fn draw(hwnd: HWND, shared: &Shared) {
         let Some(monitor) = pick(&all, &device) else {
             return;
         };
+        crate::behavior::apply(
+            &mut profile,
+            &effects,
+            &behavior,
+            monitor.rect.bottom - monitor.rect.top,
+        );
         let bitmap = render_cached(&profile);
         let size = bitmap.size as i32;
 
@@ -534,5 +619,38 @@ fn draw(hwnd: HWND, shared: &Shared) {
         }
         DeleteDC(memory);
         ReleaseDC(null_mut(), screen);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn custom_key_tracks_profile_after_deletion() {
+        let mut settings = crate::profile::Settings {
+            profiles: crate::profile::presets(),
+            ..Default::default()
+        };
+        settings.profiles[2].shortcut = Some(crate::hotkey::Hotkey::default_next());
+        let target = settings.profiles[2].clone();
+        settings.profiles.remove(0);
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(crate::State {
+            settings,
+            dirty: false,
+            save_error: None,
+            effects: Default::default(),
+            shortcut_status: vec![],
+            hotkey_ok: [true; 6],
+            temp_hidden: false,
+            exclusive_fullscreen: false,
+        }));
+        let i = lock(&shared)
+            .settings
+            .profiles
+            .iter()
+            .position(|p| p.shortcut.is_some())
+            .unwrap();
+        assert!(on_hotkey(null_mut(), &shared, HOTKEY_PROFILE + i));
+        assert_eq!(lock(&shared).settings.current(), &target);
     }
 }

@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod behavior;
 mod hotkey;
 mod overlay;
 mod profile;
@@ -21,8 +22,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{MB_OK, MessageBoxW};
 pub struct State {
     pub settings: profile::Settings,
     pub dirty: bool,
+    pub save_error: Option<String>,
+    pub effects: behavior::Effects,
     /// Whether each global hotkey could be registered: show/hide, next profile, previous
     /// profile, hold to hide, jump keys and nudge keys.
+    pub shortcut_status: Vec<bool>,
     pub hotkey_ok: [bool; 6],
     /// True while the hold-to-hide key is down. Never saved.
     pub temp_hidden: bool,
@@ -61,10 +65,29 @@ fn main() -> eframe::Result {
     let shared: Shared = Arc::new(Mutex::new(State {
         settings: profile::Settings::load(),
         dirty: false,
+        save_error: None,
+        effects: Default::default(),
+        shortcut_status: Vec::new(),
         hotkey_ok: [true; 6],
         temp_hidden: false,
         exclusive_fullscreen: false,
     }));
     let start_hidden = std::env::args().any(|a| a == "--hidden");
     ui::run(shared, start_hidden)
+}
+
+fn persist(shared: &Shared, force: bool) {
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let snapshot = {
+        let mut state = lock(shared);
+        if !std::mem::take(&mut state.dirty) && !force {
+            return;
+        }
+        state.settings.clone()
+    };
+    let error = snapshot.save().err().map(|e| e.to_string());
+    let mut state = lock(shared);
+    state.dirty |= error.is_some();
+    state.save_error = error;
 }

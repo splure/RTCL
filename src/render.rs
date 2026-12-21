@@ -48,7 +48,10 @@ impl Image {
     }
 
     pub fn load(path: &str) -> Option<Self> {
-        let mut decoder = png::Decoder::new(BufReader::new(File::open(path).ok()?));
+        Self::decode(BufReader::new(File::open(path).ok()?))
+    }
+    pub fn decode(input: impl std::io::BufRead + std::io::Seek) -> Option<Self> {
+        let mut decoder = png::Decoder::new(input);
         decoder.set_transformations(
             png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
         );
@@ -183,13 +186,17 @@ fn blur(pixels: &mut [u8], size: usize, radius: usize) {
 
 /// Draws the profile and every layer on top of it.
 pub fn render(p: &Profile) -> Bitmap {
-    let base = render_layer(p);
+    let mut base = render_layer(p);
+    if p.disabled {
+        base.pixels.fill(0);
+    }
     if p.layers.is_empty() {
         return base;
     }
     let layers: Vec<(Bitmap, i32, i32)> = p
         .layers
         .iter()
+        .filter(|l| !l.disabled)
         .map(|l| (render_layer(l), l.offset_x, l.offset_y))
         .collect();
     let reach = |b: &Bitmap, dx: i32, dy: i32| b.size as i32 / 2 + dx.abs().max(dy.abs());

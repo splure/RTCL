@@ -76,6 +76,7 @@ pub struct State {
     last_cell: Option<(i32, i32)>,
     /// The layer being edited: 0 is the base crosshair, n is `layers[n - 1]`.
     layer: usize,
+    merge_error: bool,
 }
 
 impl Default for State {
@@ -93,6 +94,7 @@ impl Default for State {
             texture: None,
             last_cell: None,
             layer: 0,
+            merge_error: false,
         }
     }
 }
@@ -123,9 +125,48 @@ impl App {
             }))
             .show(ui, |ui| {
                 layer_bar(state, ui, profile);
+                let target = layer_mut(profile, state.layer);
+                ui.horizontal_wrapped(|ui| {
+                    if state.layer > 0 {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut target.name)
+                                .desired_width(100.)
+                                .char_limit(24),
+                        );
+                    }
+                    check(ui, &mut target.disabled, "Hidden");
+                    check(ui, &mut target.locked, "Lock design");
+                    check(ui, &mut target.expand, "Expand on fire");
+                    if target.expand {
+                        ui.add(
+                            egui::DragValue::new(&mut target.spread_percent)
+                                .range(0..=200)
+                                .suffix("%"),
+                        )
+                        .on_hover_text("Share of the global firing gap");
+                    }
+                    egui::ComboBox::from_id_salt("condition")
+                        .selected_text(if target.condition.is_empty() {
+                            "Always"
+                        } else {
+                            target.condition.as_str()
+                        })
+                        .show_ui(ui, |ui| {
+                            for (key, label) in [
+                                ("", "Always"),
+                                ("Aim", "Aim"),
+                                ("Hip", "Hip"),
+                                ("Fire", "Fire"),
+                            ] {
+                                ui.selectable_value(&mut target.condition, key.into(), label);
+                            }
+                        });
+                });
                 ui.add_space(8.0);
                 let layer = state.layer;
-                tab_bar(state, ui, layer_mut(profile, layer));
+                ui.add_enabled_ui(!layer_mut(profile, layer).locked, |ui| {
+                    tab_bar(state, ui, layer_mut(profile, layer))
+                });
             });
         let layer = state.layer;
 
@@ -144,6 +185,10 @@ impl App {
                         .auto_shrink(false)
                         .show(ui, |ui| {
                             let profile = layer_mut(profile, layer);
+                            if profile.locked {
+                                ui.weak("Unlock this layer to edit its design.");
+                                return;
+                            }
                             if profile.pixel_mode {
                                 pixel_controls(state, ui, profile, layer > 0);
                                 return;
@@ -163,11 +208,16 @@ impl App {
             .show(ui, |ui| {
                 card(ui, |ui| {
                     let target = layer_mut(profile, layer);
+                    let locked = target.locked;
+                    let original = locked.then(|| target.clone());
                     if let Some(next) = toolbar(state, ui, target, can_undo, can_redo) {
                         action = Some(next);
                     }
                     ui.add_space(6.0);
                     canvas(state, ui, profile, layer);
+                    if let Some(original) = original {
+                        *layer_mut(profile, layer) = original;
+                    }
                 });
             });
         action
@@ -254,10 +304,34 @@ fn layer_bar(state: &mut State, ui: &mut egui::Ui, p: &mut Profile) {
             let name = if i == 0 {
                 "Base".to_owned()
             } else {
-                format!("Layer {}", i + 1)
+                format!(
+                    "{} {}",
+                    i,
+                    p.layers[i - 1].name.chars().take(12).collect::<String>()
+                )
             };
-            if ui.add(pill(&name).selected(state.layer == i)).clicked() {
+            let response = ui
+                .push_id(i, |ui| {
+                    ui.add(
+                        pill(&name)
+                            .selected(state.layer == i)
+                            .sense(Sense::click_and_drag()),
+                    )
+                })
+                .inner;
+            if response.clicked() {
                 state.layer = i;
+            }
+            if i > 0 {
+                response.dnd_set_drag_payload(i);
+                if let Some(from) = response.dnd_release_payload::<usize>()
+                    && *from > 0
+                    && *from <= p.layers.len()
+                {
+                    let layer = p.layers.remove(*from - 1);
+                    p.layers.insert(i - 1, layer);
+                    state.layer = i;
+                }
             }
         }
         if p.layers.len() < MAX_LAYERS && ui.add(pill("Add layer")).clicked() {
@@ -270,7 +344,45 @@ fn layer_bar(state: &mut State, ui: &mut egui::Ui, p: &mut Profile) {
             });
             state.layer = p.layers.len();
         }
-        if state.layer > 0 && ui.add(pill("Remove this layer")).clicked() {
+        if state.layer > 0 {
+            let i = state.layer - 1;
+            if i > 0 && ui.button("Lower").clicked() {
+                p.layers.swap(i, i - 1);
+                state.layer -= 1;
+            }
+            if i + 1 < p.layers.len() && ui.button("Raise").clicked() {
+                p.layers.swap(i, i + 1);
+                state.layer += 1;
+            }
+            if p.layers.len() < MAX_LAYERS && ui.button("Duplicate").clicked() {
+                let mut copy = p.layers[i].clone();
+                copy.name.push_str(" copy");
+                copy.locked = false;
+                p.layers.insert(i + 1, copy);
+                state.layer += 1;
+            }
+        }
+        if !p.layers.is_empty()
+            && std::iter::once(&*p)
+                .chain(&p.layers)
+                .all(|l| !l.locked && !l.disabled && l.condition.is_empty())
+            && ui
+                .button("Merge visible")
+                .on_hover_text("Flatten all layers to a static PNG. Undo restores the layers.")
+                .clicked()
+        {
+            state.merge_error = merge(p).is_none();
+            if !state.merge_error {
+                state.layer = 0;
+            }
+        }
+        if state.merge_error {
+            ui.weak("Could not save PNG. Merged size must be 8 to 400 px.");
+        }
+        if state.layer > 0
+            && !p.layers[state.layer - 1].locked
+            && ui.add(pill("Remove this layer")).clicked()
+        {
             p.layers.remove(state.layer - 1);
             state.layer -= 1;
         }
@@ -978,6 +1090,46 @@ fn resample(p: &mut Profile, new_size: i32) {
         }
     }
     p.set_pixel_bytes(&out);
+}
+
+fn merge(p: &mut Profile) -> Option<()> {
+    let mut image = render::render(p);
+    if !(8..=400).contains(&image.size) {
+        return None;
+    }
+    for pixel in image.pixels.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        if let Some(divisor) = std::num::NonZeroU32::new(alpha) {
+            for channel in &mut pixel[..3] {
+                *channel = ((u32::from(*channel) * 255 + alpha / 2) / divisor).min(255) as u8;
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, image.size as u32, image.size as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&image.pixels).ok()?;
+        writer.finish().ok()?;
+    }
+    let path = crate::profile::store_image(&bytes)?;
+    *p = Profile {
+        name: p.name.clone(),
+        favorite: p.favorite,
+        folder: p.folder.clone(),
+        application: p.application.clone(),
+        shortcut: p.shortcut,
+        offset_x: p.offset_x,
+        offset_y: p.offset_y,
+        image_path: path,
+        line_style: "Image".into(),
+        image_size: image.size as i32,
+        outline: false,
+        ..Default::default()
+    };
+    Some(())
 }
 
 #[cfg(test)]

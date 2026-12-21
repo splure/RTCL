@@ -225,7 +225,11 @@ impl App {
                     .color(pal(ui).danger),
             );
         }
-        check(ui, &mut nudge, "Ctrl+Alt+arrows move the crosshair by one pixel");
+        check(
+            ui,
+            &mut nudge,
+            "Ctrl+Alt+arrows move the crosshair by one pixel",
+        );
         if !ok[5] {
             ui.label(
                 egui::RichText::new("Some of these are taken by another app.")

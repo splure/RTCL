@@ -1,5 +1,6 @@
-//! The settings window: a top bar with three pages.
+//! The settings window: a top bar with five pages.
 
+mod behavior;
 mod designer;
 mod home;
 mod profiles;
@@ -30,6 +31,7 @@ enum Page {
     Home,
     Designer,
     Profiles,
+    Behavior,
     Settings,
 }
 
@@ -136,6 +138,7 @@ impl App {
             {
                 Some("designer") => Page::Designer,
                 Some("profiles") => Page::Profiles,
+                Some("behavior") => Page::Behavior,
                 Some("settings") => Page::Settings,
                 _ => Page::Home,
             },
@@ -168,6 +171,9 @@ impl App {
         {
             let mut state = lock(&self.shared);
             let i = state.settings.selected;
+            if state.settings.profiles[i].shortcut != profile.shortcut {
+                self.overlay.reload_hotkeys();
+            }
             state.settings.profiles[i] = profile;
             state.dirty = true;
         }
@@ -382,7 +388,8 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     // Centre the tab group on the window.
-                    let wanted = ui.max_rect().center().x - 150.0;
+                    let wanted =
+                        (ui.max_rect().center().x - 191.0).min(ui.max_rect().right() - 680.);
                     ui.add_space((wanted - ui.cursor().left()).max(12.0));
                     egui::Frame::new()
                         .fill(colors.card)
@@ -395,6 +402,7 @@ impl App {
                                 (Page::Home, "Home"),
                                 (Page::Designer, "Designer"),
                                 (Page::Profiles, "Profiles"),
+                                (Page::Behavior, "Behavior"),
                                 (Page::Settings, "Settings"),
                             ] {
                                 let on = self.page == page;
@@ -439,7 +447,31 @@ impl App {
                         let before = selected;
                         egui::ComboBox::from_id_salt("quick-profile")
                             .width(150.0)
-                            .show_index(ui, &mut selected, names.len(), |i| names[i].clone());
+                            .selected_text(&names[selected])
+                            .show_ui(ui, |ui| {
+                                let profiles = lock(&self.shared).settings.profiles.clone();
+                                self.refresh_thumbs(ui.ctx(), &profiles);
+                                for (i, p) in profiles.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            egui::vec2(38., 38.),
+                                            egui::Sense::click(),
+                                        );
+                                        profiles::draw_thumb(ui.painter(), rect, 4, self.thumb(i));
+                                        let label = if p.favorite {
+                                            format!("* {}", p.name)
+                                        } else {
+                                            p.name.clone()
+                                        };
+                                        if ui.selectable_label(i == selected, label).clicked()
+                                            || response.clicked()
+                                        {
+                                            selected = i;
+                                            ui.close();
+                                        }
+                                    });
+                                }
+                            });
                         if selected != before {
                             self.select(selected);
                         }
@@ -470,6 +502,14 @@ impl eframe::App for App {
         self.backdrop(ui);
         self.title_bar(ui);
         self.top_bar(ui);
+        if let Some(error) = lock(&self.shared).save_error.clone() {
+            egui::Panel::bottom("save-error").show(ui, |ui| {
+                ui.colored_label(
+                    Color32::LIGHT_RED,
+                    format!("Settings not saved. Retrying automatically. {error}"),
+                );
+            });
+        }
         // Keep the snow moving, but not while hidden in the tray.
         // SAFETY: our own window handle.
         if self.window != 0 && unsafe { IsWindowVisible(self.window as HWND) } != 0 {
@@ -493,7 +533,10 @@ impl eframe::App for App {
         if progress < 1.0 {
             ui.ctx().request_repaint();
         }
-        let original = self.current();
+        let (index, original) = {
+            let st = lock(&self.shared);
+            (st.settings.selected, st.settings.current().clone())
+        };
         let mut profile = original.clone();
         let mut action = None;
         let page_frame = egui::Frame::new()
@@ -517,13 +560,25 @@ impl eframe::App for App {
                         Page::Home => self.home_page(ui),
                         Page::Designer => action = self.designer_page(ui, &mut profile),
                         Page::Profiles => self.profiles_page(ui),
+                        Page::Behavior => self.behavior_page(ui, &mut profile),
                         Page::Settings => self.settings_page(ui),
                     }
                 });
             });
 
         if profile != original {
-            self.set_current(profile);
+            let mut st = lock(&self.shared);
+            if let Some(p) = st.settings.profiles.get_mut(index)
+                && *p == original
+            {
+                if p.shortcut != profile.shortcut {
+                    self.overlay.reload_hotkeys();
+                }
+                *p = profile;
+                st.dirty = true;
+                drop(st);
+                self.overlay.refresh();
+            }
         }
         match action {
             Some(Action::Undo) => self.undo(),
@@ -534,6 +589,6 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
-        lock(&self.shared).settings.save();
+        crate::persist(&self.shared, true);
     }
 }

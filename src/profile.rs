@@ -10,8 +10,8 @@ use crate::hotkey::Hotkey;
 const CODE_PREFIX: &str = "RT1:";
 // Room for a painted grid on every layer.
 const MAX_CODE_LEN: usize = 160_000;
-const MAX_PACK_LEN: usize = 4_000_000;
-const MAX_PACK_PROFILES: usize = 200;
+const MAX_PACK_LEN: usize = 64_000_000;
+const MAX_PACK_PROFILES: usize = 1000;
 pub const PIXEL_SIZES: [i32; 4] = [16, 24, 32, 48];
 pub const MAX_LAYERS: usize = 5;
 
@@ -19,6 +19,15 @@ pub const MAX_LAYERS: usize = 5;
 #[serde(rename_all = "PascalCase", default)]
 pub struct Profile {
     pub name: String,
+    pub favorite: bool,
+    pub folder: String,
+    pub application: String,
+    pub shortcut: Option<Hotkey>,
+    pub disabled: bool,
+    pub locked: bool,
+    pub condition: String,
+    pub expand: bool,
+    pub spread_percent: i32,
     pub color: String,
     /// One of `shapes::LINE_STYLES`. Empty in settings saved before styles existed.
     #[serde(default)]
@@ -67,6 +76,15 @@ pub struct Profile {
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            favorite: false,
+            folder: String::new(),
+            application: String::new(),
+            shortcut: None,
+            disabled: false,
+            locked: false,
+            condition: String::new(),
+            expand: true,
+            spread_percent: 100,
             name: "Default".into(),
             color: "#00FF66".into(),
             line_style: "Rectangle".into(),
@@ -108,12 +126,14 @@ impl Default for Profile {
 impl Profile {
     /// Forces every number into its slider range; files and share codes are untrusted.
     pub fn clamp(&mut self) {
+        self.shortcut = self.shortcut.filter(|k| k.is_valid() && k.mods != 0);
         self.layers.truncate(MAX_LAYERS);
         for layer in &mut self.layers {
             layer.layers.clear();
             layer.clamp();
         }
         let limit = |v: &mut i32, lo, hi| *v = (*v).clamp(lo, hi);
+        limit(&mut self.spread_percent, 0, 200);
         limit(&mut self.arms, 1, 12);
         limit(&mut self.blur, 0, 8);
         limit(&mut self.angle, 10, 170);
@@ -171,6 +191,8 @@ impl Profile {
     /// sent must never be loaded.
     fn scrub(&mut self) {
         self.image_path.clear();
+        self.application.clear();
+        self.shortcut = None;
         self.layers.iter_mut().for_each(Self::scrub);
     }
 
@@ -202,28 +224,89 @@ struct Pack {
 }
 
 /// A file holding several profiles, for backups and sharing whole sets.
-pub fn export_pack(profiles: &[Profile]) -> String {
+pub fn export_pack(profiles: &[Profile]) -> Result<String, String> {
+    if profiles.len() > MAX_PACK_PROFILES {
+        return Err("Too many profiles for one pack (maximum 1,000).".into());
+    }
     let mut profiles = profiles.to_vec();
-    profiles.iter_mut().for_each(Profile::scrub);
-    serde_json::to_string_pretty(&Pack { rtcl: 1, profiles }).expect("profiles always serialise")
+    let mut budget = MAX_PACK_LEN;
+    for p in &mut profiles {
+        embed(p, &mut budget)?;
+        for layer in &mut p.layers {
+            embed(layer, &mut budget)?;
+        }
+    }
+    let json = serde_json::to_string(&Pack { rtcl: 2, profiles }).map_err(|e| e.to_string())?;
+    if json.len() > MAX_PACK_LEN {
+        return Err("Pack exceeds 64 MB.".into());
+    }
+    Ok(json)
 }
 
-/// Reads an exported pack, or a text file with one share code per line.
+fn embed(p: &mut Profile, budget: &mut usize) -> Result<(), String> {
+    p.application.clear();
+    p.shortcut = None;
+    if p.image_path.is_empty() {
+        return Ok(());
+    }
+    let path = &p.image_path;
+    if std::fs::metadata(path)
+        .map_err(|_| "Missing PNG. Relink it before exporting.")?
+        .len()
+        > *budget as u64
+    {
+        return Err("Pack exceeds 64 MB.".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    crate::render::Image::decode(std::io::Cursor::new(&bytes)).ok_or("Invalid PNG.")?;
+    let encoded = format!("png:{}", STANDARD.encode(bytes));
+    *budget = budget
+        .checked_sub(encoded.len())
+        .ok_or("Pack exceeds 64 MB.")?;
+    p.image_path = encoded;
+    Ok(())
+}
+
+fn restore(p: &mut Profile, version: u32) -> Option<()> {
+    p.application.clear();
+    p.shortcut = None;
+    let source = std::mem::take(&mut p.image_path);
+    if version == 2 && !source.is_empty() {
+        let bytes = STANDARD.decode(source.strip_prefix("png:")?).ok()?;
+        crate::render::Image::decode(std::io::Cursor::new(&bytes))?;
+        p.image_path = store_image(&bytes)?;
+    }
+    Some(())
+}
+
 pub fn import_pack(text: &str) -> Option<Vec<Profile>> {
     if text.len() > MAX_PACK_LEN {
         return None;
     }
     let text = text.trim_start_matches('\u{feff}');
-    let mut profiles = match serde_json::from_str::<Pack>(text) {
-        Ok(pack) => pack.profiles,
-        Err(_) => text.lines().filter_map(Profile::from_share_code).collect(),
+    let (mut profiles, version) = match serde_json::from_str::<Pack>(text) {
+        Ok(pack) if matches!(pack.rtcl, 1 | 2) => (pack.profiles, pack.rtcl),
+        Ok(_) => return None,
+        Err(_) => (
+            text.lines()
+                .filter(|l| !l.trim().is_empty())
+                .filter_map(Profile::from_share_code)
+                .take(MAX_PACK_PROFILES + 1)
+                .collect::<Vec<_>>(),
+            1,
+        ),
     };
-    profiles.truncate(MAX_PACK_PROFILES);
-    for profile in &mut profiles {
-        profile.scrub();
-        profile.clamp();
+    if profiles.is_empty() || profiles.len() > MAX_PACK_PROFILES {
+        return None;
     }
-    (!profiles.is_empty()).then_some(profiles)
+    for p in &mut profiles {
+        p.clamp();
+        restore(p, version)?;
+        for layer in &mut p.layers {
+            restore(layer, version)?;
+        }
+    }
+    Some(profiles)
 }
 
 /// Ready-made starting points for the Profiles page.
@@ -367,7 +450,7 @@ pub fn presets() -> Vec<Profile> {
     ]
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Settings {
     pub profiles: Vec<Profile>,
@@ -388,6 +471,7 @@ pub struct Settings {
     pub jump_keys: bool,
     /// Ctrl+Alt+arrows move the crosshair one pixel.
     pub nudge_keys: bool,
+    pub behavior: crate::behavior::Options,
 }
 
 impl Default for Settings {
@@ -405,6 +489,7 @@ impl Default for Settings {
             hold_key: None,
             jump_keys: false,
             nudge_keys: false,
+            behavior: Default::default(),
         }
     }
 }
@@ -470,41 +555,46 @@ impl Settings {
         settings.repaired()
     }
 
-    pub fn save(&self) {
+    pub fn save(&self) -> std::io::Result<()> {
         use std::io::Write;
-        let Some(path) = Self::path() else { return };
-        let Ok(json) = serde_json::to_string_pretty(self) else {
-            return;
-        };
+        let path = Self::path().ok_or_else(|| std::io::Error::other("APPDATA unavailable"))?;
+        let json = serde_json::to_vec_pretty(self)?;
         if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            std::fs::create_dir_all(dir)?;
         }
-        // Write, flush to disk, then rename, so a crash or power cut never leaves half a file.
         let temp = path.with_extension("json.tmp");
-        let written = std::fs::File::create(&temp).and_then(|mut file| {
-            file.write_all(json.as_bytes())?;
-            file.sync_all()
-        });
-        if written.is_ok() {
-            let _ = std::fs::rename(&temp, &path);
-        }
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(temp, path)
     }
 }
 
-/// Copies a chosen PNG next to the settings, so moving the original never breaks the profile.
 pub fn import_image(source: &std::path::Path) -> Option<String> {
+    store_image(&std::fs::read(source).ok()?)
+}
+
+pub(crate) fn store_image(bytes: &[u8]) -> Option<String> {
+    use std::io::Write;
     let dir = Settings::dir()?.join("images");
     std::fs::create_dir_all(&dir).ok()?;
-    let stem = source
-        .file_stem()?
-        .to_string_lossy()
-        .replace(|c: char| !c.is_alphanumeric(), "_");
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    let target = dir.join(format!("{stem}-{nonce}.png"));
-    std::fs::copy(source, &target).ok()?;
-    Some(target.to_string_lossy().into_owned())
+        .ok()?
+        .as_nanos();
+    for i in 0..100 {
+        let target = dir.join(format!("rtcl-{nonce}-{i}.png"));
+        match std::fs::File::create_new(&target) {
+            Ok(mut file) => {
+                file.write_all(bytes).ok()?;
+                return Some(target.to_string_lossy().into_owned());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -601,7 +691,7 @@ mod tests {
     #[test]
     fn packs_round_trip_and_accept_code_lists() {
         let profiles = presets();
-        let back = import_pack(&export_pack(&profiles)).unwrap();
+        let back = import_pack(&export_pack(&profiles).unwrap()).unwrap();
         assert_eq!(back, profiles);
         let codes = format!(
             "{}\nnot a code\n{}",
@@ -610,6 +700,44 @@ mod tests {
         );
         assert_eq!(import_pack(&codes).unwrap().len(), 2);
         assert!(import_pack("hello").is_none());
+    }
+
+    #[test]
+    fn local_rules_stay_local() {
+        let p = Profile {
+            application: "game.exe".into(),
+            shortcut: Some(Hotkey::default_next()),
+            ..Default::default()
+        };
+        let code = Profile::from_share_code(&p.to_share_code()).unwrap();
+        let pack = import_pack(&export_pack(&[p]).unwrap()).unwrap();
+        for item in [&code, &pack[0]] {
+            assert!(item.application.is_empty());
+            assert!(item.shortcut.is_none());
+        }
+    }
+    #[test]
+    fn png_pack_uses_bytes_not_paths() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon.png");
+        let mut item = Profile {
+            image_path: path.display().to_string(),
+            ..Default::default()
+        };
+        let json = export_pack(&[item.clone()]).unwrap();
+        let packed: Pack = serde_json::from_str(&json).unwrap();
+        let bytes = STANDARD
+            .decode(packed.profiles[0].image_path.strip_prefix("png:").unwrap())
+            .unwrap();
+        assert_eq!(bytes, std::fs::read(path).unwrap());
+        assert!(restore(&mut item, 2).is_none());
+        restore(&mut item, 1).unwrap();
+        assert!(item.image_path.is_empty());
+    }
+    #[test]
+    fn pack_over_two_hundred_round_trips() {
+        let p = vec![Profile::default(); 201];
+        assert_eq!(import_pack(&export_pack(&p).unwrap()).unwrap(), p);
+        assert!(export_pack(&vec![Profile::default(); MAX_PACK_PROFILES + 1]).is_err());
     }
 
     #[test]

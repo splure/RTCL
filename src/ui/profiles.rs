@@ -1,4 +1,4 @@
-﻿//! The profiles page: a gallery of saved crosshairs.
+//! The profiles page: a gallery of saved crosshairs.
 
 use eframe::egui::{self, Color32, Sense, Stroke, vec2};
 
@@ -9,6 +9,9 @@ use crate::{lock, render};
 
 #[derive(Default)]
 pub struct State {
+    query: String,
+    favorites: bool,
+    folder: String,
     thumbs: Vec<Option<(Profile, egui::TextureHandle)>>,
     /// The profile whose Delete button is waiting for a second click.
     confirm: Option<usize>,
@@ -25,6 +28,7 @@ enum Op {
     Duplicate(usize),
     Delete(usize),
     Rename(usize, String),
+    Organize(usize, bool, String),
     Share(usize),
     Add(Box<Profile>),
     Paste,
@@ -126,10 +130,24 @@ impl App {
                         as usize)
                         .max(1);
                     ui.spacing_mut().item_spacing = vec2(gap, gap);
-                    for (row, chunk) in profiles.chunks(columns).enumerate() {
+                    ui.horizontal_wrapped(|ui|{
+                        ui.add(egui::TextEdit::singleline(&mut self.profiles.query).hint_text("Search profiles").desired_width(180.));
+                        ui.checkbox(&mut self.profiles.favorites,"Favorites only");
+                        let folder=&mut self.profiles.folder;
+                        egui::ComboBox::from_id_salt("folders").selected_text(if folder.is_empty(){"All folders"}else{folder.as_str()}).show_ui(ui,|ui|{
+                            ui.selectable_value(folder,String::new(),"All folders");
+                            for name in profiles.iter().map(|p|&p.folder).filter(|x|!x.is_empty()).collect::<std::collections::BTreeSet<_>>(){
+                                ui.selectable_value(folder,name.clone(),name);
+                            }
+                        });
+                    });
+                    let query=self.profiles.query.trim().to_lowercase();
+                    let filtered:Vec<_>=profiles.iter().enumerate().filter(|(_,p)|
+                      (!self.profiles.favorites||p.favorite)&&(self.profiles.folder.is_empty()||self.profiles.folder==p.folder)&&p.name.to_lowercase().contains(&query)).collect();
+                    if filtered.is_empty(){ui.weak("No profiles match these filters.");}
+                    for chunk in filtered.chunks(columns) {
                         ui.horizontal(|ui| {
-                            for (offset, profile) in chunk.iter().enumerate() {
-                                let i = row * columns + offset;
+                            for &(i,profile) in chunk {
                                 self.profile_card(
                                     ui,
                                     i,
@@ -163,7 +181,7 @@ impl App {
                         }
                     });
                     ui.weak(
-                        "A file holds every profile, with layers. Import also reads a text file with one code per line.",
+                        "Files include PNGs and layers. Codes omit PNGs. Application rules stay local.",
                     );
                 });
         });
@@ -196,6 +214,17 @@ impl App {
                 ui.vertical(|ui| {
                     let inner = CARD_WIDTH - 24.0;
                     ui.set_width(inner);
+                    let (mut favorite, mut folder) = (profile.favorite, profile.folder.clone());
+                    ui.checkbox(&mut favorite, "Favorite");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut folder)
+                            .hint_text("Folder")
+                            .desired_width(inner)
+                            .char_limit(48),
+                    );
+                    if favorite != profile.favorite || folder != profile.folder {
+                        ops.push(Op::Organize(index, favorite, folder));
+                    }
                     let (rect, response) =
                         ui.allocate_exact_size(vec2(inner, THUMB_HEIGHT), Sense::click());
                     let painter = ui.painter_at(rect);
@@ -262,6 +291,8 @@ impl App {
                 Op::Duplicate(i) => {
                     let copy = Profile {
                         name: format!("{} copy", profiles[i].name),
+                        application: String::new(),
+                        shortcut: None,
                         ..profiles[i].clone()
                     };
                     self.push_profile(copy);
@@ -276,15 +307,25 @@ impl App {
                         let mut state = lock(&self.shared);
                         state.settings.profiles.remove(i);
                         let last = state.settings.profiles.len() - 1;
-                        state.settings.selected = state.settings.selected.min(last);
+
                         if i < state.settings.selected {
                             state.settings.selected -= 1;
                         }
+                        state.settings.selected = state.settings.selected.min(last);
                         state.dirty = true;
                     }
                     self.history.stale = true;
                     self.overlay.refresh();
+                    self.overlay.reload_hotkeys();
                     self.message = "Deleted.".into();
+                }
+                Op::Organize(i, favorite, folder) => {
+                    let mut st = lock(&self.shared);
+                    if let Some(p) = st.settings.profiles.get_mut(i) {
+                        p.favorite = favorite;
+                        p.folder = folder;
+                        st.dirty = true;
+                    }
                 }
                 Op::Rename(i, name) => {
                     let mut state = lock(&self.shared);
@@ -298,10 +339,14 @@ impl App {
                     // Our own code on the clipboard is not news.
                     self.profiles.dismissed = code.clone();
                     ctx.copy_text(code);
-                    self.message = format!(
-                        "Code for \"{}\" copied. Send it to a friend.",
-                        profiles[i].name
-                    );
+                    self.message = if std::iter::once(&profiles[i])
+                        .chain(&profiles[i].layers)
+                        .any(|p| !p.image_path.is_empty())
+                    {
+                        "Copied without PNGs. Export a file to include the images.".into()
+                    } else {
+                        format!("Copied code for {}.", profiles[i].name)
+                    };
                 }
                 Op::AddClip => {
                     if let Some((text, found)) = self.profiles.clip.take() {
@@ -321,9 +366,11 @@ impl App {
                         .set_file_name("rtcl-profiles.json")
                         .save_file();
                     if let Some(path) = file {
-                        self.message = match std::fs::write(&path, export_pack(profiles)) {
+                        self.message = match export_pack(profiles)
+                            .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()))
+                        {
                             Ok(()) => format!("Saved {} profiles.", profiles.len()),
-                            Err(_) => "Could not write that file.".into(),
+                            Err(error) => error,
                         };
                     }
                 }
@@ -338,12 +385,17 @@ impl App {
                         match found {
                             Some(list) => {
                                 let count = list.len();
-                                for profile in list {
-                                    self.push_profile(profile);
+                                {
+                                    let mut state=lock(&self.shared);
+                                    state.settings.profiles.extend(list);
+                                    state.settings.selected=state.settings.profiles.len()-1;
+                                    state.dirty=true;
                                 }
+                                self.history.stale=true;
+                                self.overlay.refresh();
                                 self.message = format!("Imported {count} profiles.");
                             }
-                            None => self.message = "That file holds no RTCL profiles.".into(),
+                            None => self.message = "Import failed. Check the format, PNGs and limits (64 MB, 1,000 profiles).".into(),
                         }
                     }
                 }
