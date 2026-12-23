@@ -21,8 +21,7 @@ use windows_sys::Win32::UI::Shell::SHQueryUserNotificationState;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::hotkey::{MOD_ALT, MOD_CONTROL};
-use crate::profile::Profile;
-use crate::render::{render, render_cached};
+use crate::render::render_cached;
 use crate::{Shared, lock, wide};
 
 pub const WM_REFRESH: u32 = WM_APP + 1;
@@ -519,18 +518,13 @@ fn build_tray(hwnd: HWND) -> Option<tray_icon::TrayIcon> {
         }
     }));
 
-    let icon = render(&Profile {
-        gap: 3,
-        length: 9,
-        thickness: 4,
-        ..Default::default()
-    });
-    let size = icon.size as u32;
+    // Resource 1 is assets/icon.ico (see icon.rc); None picks the tray's own size.
+    let icon = Icon::from_resource(1, None).ok()?;
     TrayIconBuilder::new()
         .with_tooltip("RTCL")
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
-        .with_icon(Icon::from_rgba(icon.pixels, size, size).ok()?)
+        .with_icon(icon)
         .build()
         .ok()
 }

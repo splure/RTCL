@@ -1,6 +1,6 @@
 //! The profiles page: a gallery of saved crosshairs.
 
-use eframe::egui::{self, Color32, Sense, Stroke, vec2};
+use eframe::egui::{self, Color32, Sense, vec2};
 
 use super::App;
 use super::widgets::{card, display_font, heading, pal, pill};
@@ -199,14 +199,8 @@ impl App {
         ops: &mut Vec<Op>,
     ) {
         let colors = pal(ui);
-        let stroke = if selected {
-            Stroke::new(2.0, colors.accent)
-        } else {
-            Stroke::new(2.0, colors.background)
-        };
         egui::Frame::new()
-            .fill(colors.background)
-            .stroke(stroke)
+            .fill(colors.selected_fill(colors.surface, selected))
             .corner_radius(16)
             .inner_margin(12)
             .show(ui, |ui| {

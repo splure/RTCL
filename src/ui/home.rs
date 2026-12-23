@@ -1,6 +1,6 @@
 //! The home page: the current crosshair, its status, and a shortcut to every profile.
 
-use eframe::egui::{self, Align2, Sense, Stroke, vec2};
+use eframe::egui::{self, Align2, Sense, vec2};
 
 use super::profiles::draw_thumb;
 use super::widgets::{card, display_font, heading, pal, pill, primary};
@@ -64,7 +64,7 @@ impl App {
                             ui.add_space(12.0);
                             if exclusive {
                                 egui::Frame::new()
-                                    .stroke(Stroke::new(1.0, colors.danger))
+                                    .fill(colors.card.lerp_to_gamma(colors.danger, 0.12))
                                     .corner_radius(10)
                                     .inner_margin(10)
                                     .show(ui, |ui| {
@@ -196,12 +196,7 @@ impl App {
                 0.12,
             );
             let fill = colors.surface.lerp_to_gamma(colors.surface_hover, hover);
-            let stroke = if i == selected {
-                Stroke::new(2.0, colors.accent)
-            } else {
-                Stroke::NONE
-            };
-            painter.rect(rect, 14.0, fill, stroke, egui::StrokeKind::Inside);
+            painter.rect_filled(rect, 14.0, colors.selected_fill(fill, i == selected));
             let thumb = egui::Rect::from_min_size(rect.min + vec2(7.0, 7.0), vec2(40.0, 40.0));
             draw_thumb(&painter.with_clip_rect(thumb), thumb, 8, self.thumb(i));
             painter.text(

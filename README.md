@@ -38,7 +38,7 @@ Settings are saved in `%APPDATA%\RTCL`.
 
 ## Font
 
-The interface uses [Geist](https://github.com/vercel/geist-font), included under the SIL Open Font License ([assets/fonts/OFL.txt](assets/fonts/OFL.txt)).
+The interface uses bundled Rubik Regular and SemiBold ([license](assets/fonts/Rubik-OFL.txt)) with built-in fallbacks. Text crosshairs still use [Geist](https://github.com/vercel/geist-font), included under the SIL Open Font License ([assets/fonts/OFL.txt](assets/fonts/OFL.txt)).
 
 ## Games and anti-cheat
 

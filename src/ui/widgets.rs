@@ -6,7 +6,7 @@ use eframe::egui::{self, Color32, CornerRadius, FontFamily, Stroke};
 
 use crate::render::parse_color;
 
-/// Colours for one theme: deep navy page, cards, one coral accent.
+/// Colours for one theme: page, cards, one coral accent.
 #[derive(Clone, Copy)]
 pub struct Pal {
     pub accent: Color32,
@@ -16,7 +16,7 @@ pub struct Pal {
     pub card: Color32,
     pub surface: Color32,
     pub surface_hover: Color32,
-    pub line: Color32,
+    pub unchecked: Color32,
     pub ink: Color32,
     pub muted: Color32,
     pub thumb: Color32,
@@ -35,7 +35,7 @@ const LIGHT: Pal = Pal {
     card: rgb(255, 255, 255),
     surface: rgb(236, 240, 247),
     surface_hover: rgb(222, 230, 244),
-    line: rgb(214, 222, 235),
+    unchecked: rgb(191, 202, 220),
     ink: rgb(14, 22, 36),
     muted: rgb(96, 110, 132),
     thumb: rgb(255, 255, 255),
@@ -46,11 +46,11 @@ const DARK: Pal = Pal {
     accent: rgb(212, 71, 71),
     accent_hover: rgb(228, 98, 98),
     on_accent: rgb(255, 255, 255),
-    background: rgb(0, 0, 0),
-    card: rgb(10, 10, 10),
-    surface: rgb(20, 20, 20),
-    surface_hover: rgb(34, 34, 34),
-    line: rgb(38, 38, 38),
+    background: rgb(24, 24, 24),
+    card: rgb(32, 32, 32),
+    surface: rgb(43, 43, 43),
+    surface_hover: rgb(56, 56, 56),
+    unchecked: rgb(76, 76, 76),
     ink: rgb(240, 240, 240),
     muted: rgb(160, 160, 160),
     thumb: rgb(240, 240, 240),
@@ -64,6 +64,16 @@ pub const ROUND: CornerRadius = CornerRadius::same(255);
 pub const SWATCHES: [&str; 6] = [
     "#00FF66", "#00E5FF", "#FF2D55", "#FFE600", "#FF00E5", "#FFFFFF",
 ];
+
+impl Pal {
+    pub fn selected_fill(self, fill: Color32, selected: bool) -> Color32 {
+        if selected {
+            fill.lerp_to_gamma(self.accent, 0.32)
+        } else {
+            fill
+        }
+    }
+}
 
 pub fn pal(ui: &egui::Ui) -> Pal {
     if ui.visuals().dark_mode { DARK } else { LIGHT }
@@ -142,7 +152,6 @@ pub fn range_scene(painter: &egui::Painter, rect: egui::Rect, radius: u8) {
 pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::new()
         .fill(pal(ui).card)
-        .stroke(Stroke::new(1.0, pal(ui).line))
         .corner_radius(8)
         .inner_margin(16)
         .show(ui, |ui| {
@@ -200,13 +209,7 @@ pub fn check(ui: &mut egui::Ui, value: &mut bool, label: &str) {
     } else {
         colors.accent
     };
-    painter.rect(
-        square,
-        5.0,
-        colors.card.lerp_to_gamma(on_color, k),
-        Stroke::new(1.5, colors.line.lerp_to_gamma(on_color, k)),
-        egui::StrokeKind::Inside,
-    );
+    painter.rect_filled(square, 5.0, colors.unchecked.lerp_to_gamma(on_color, k));
     if k > 0.0 {
         let c = square.center();
         let points = [
@@ -253,7 +256,6 @@ pub fn color_picker(ui: &mut egui::Ui, hex: &mut String) {
             let [r, g, b] = parse_color(swatch_hex).unwrap_or_default();
             let swatch = egui::Button::new("")
                 .fill(Color32::from_rgb(r, g, b))
-                .stroke(Stroke::new(1.0, pal(ui).line))
                 .corner_radius(PILL)
                 .min_size(egui::vec2(28.0, 28.0));
             if ui.add(swatch).on_hover_text(swatch_hex).clicked() {
@@ -273,12 +275,13 @@ pub fn color_picker(ui: &mut egui::Ui, hex: &mut String) {
 pub fn visuals(base: egui::Visuals, p: Pal) -> egui::Visuals {
     let mut visuals = base;
     visuals.panel_fill = p.background;
+    visuals.window_stroke = Stroke::NONE;
     visuals.window_fill = p.background;
-    visuals.extreme_bg_color = p.card;
+    visuals.extreme_bg_color = p.surface;
     visuals.override_text_color = Some(p.ink);
     visuals.weak_text_color = Some(p.muted);
     visuals.selection.bg_fill = p.accent;
-    visuals.selection.stroke = Stroke::new(1.0, p.on_accent);
+    visuals.selection.stroke = Stroke::new(0.0, p.on_accent);
     visuals.slider_trailing_fill = true;
     let widgets = &mut visuals.widgets;
     for (widget, fill) in [
@@ -289,7 +292,7 @@ pub fn visuals(base: egui::Visuals, p: Pal) -> egui::Visuals {
     ] {
         widget.weak_bg_fill = fill;
         widget.bg_fill = fill;
-        widget.bg_stroke = Stroke::new(1.0, p.line);
+        widget.bg_stroke = Stroke::NONE;
         widget.corner_radius = CornerRadius::same(6);
         widget.fg_stroke = Stroke::new(1.0, p.ink);
     }
@@ -297,34 +300,36 @@ pub fn visuals(base: egui::Visuals, p: Pal) -> egui::Visuals {
     widgets.hovered.bg_fill = p.accent_hover;
     widgets.active.bg_fill = p.accent_hover;
     widgets.inactive.bg_fill = p.thumb;
-    widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.line);
+    widgets.noninteractive.bg_stroke = Stroke::NONE;
     widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.ink);
     visuals
 }
 
 pub fn setup_style(ctx: &egui::Context) {
-    // Geist (SIL Open Font License, see assets/fonts/OFL.txt), compiled in. The rest of
-    // egui's list stays behind as a fallback for symbols.
+    // Bundle both Rubik weights and retain egui's fallback glyphs.
     let mut fonts = egui::FontDefinitions::default();
-    let text = include_bytes!("../../assets/fonts/Geist-Regular.otf");
-    let display = include_bytes!("../../assets/fonts/Geist-SemiBold.otf");
-    fonts
-        .font_data
-        .insert("geist".into(), egui::FontData::from_static(text).into());
-    fonts.font_data.insert(
-        "geist-semibold".into(),
-        egui::FontData::from_static(display).into(),
-    );
+    for (name, data) in [
+        (
+            "Rubik",
+            include_bytes!("../../assets/fonts/Rubik-Regular.ttf").as_slice(),
+        ),
+        (
+            "Rubik SemiBold",
+            include_bytes!("../../assets/fonts/Rubik-SemiBold.ttf").as_slice(),
+        ),
+    ] {
+        fonts
+            .font_data
+            .insert(name.into(), egui::FontData::from_static(data).into());
+    }
+    let mut body = fonts.families[&FontFamily::Proportional].clone();
+    body.insert(0, "Rubik".into());
+    let mut headings = vec!["Rubik SemiBold".into()];
+    headings.extend(body.iter().cloned());
+    fonts.families.insert(FontFamily::Proportional, body);
     fonts
         .families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, "geist".into());
-    let mut heading_stack = vec!["geist-semibold".to_owned()];
-    heading_stack.extend(fonts.families[&FontFamily::Proportional].clone());
-    fonts
-        .families
-        .insert(FontFamily::Name("display".into()), heading_stack);
+        .insert(FontFamily::Name("display".into()), headings);
     ctx.set_fonts(fonts);
 
     ctx.set_visuals_of(egui::Theme::Light, visuals(egui::Visuals::light(), LIGHT));

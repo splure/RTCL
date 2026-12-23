@@ -1,4 +1,4 @@
-//! Turns a profile into pixels. The overlay, the designer and the tray icon all use this.
+//! Turns a profile into pixels. The overlay and the designer both use this.
 
 use std::fs::File;
 use std::io::BufReader;

@@ -781,13 +781,8 @@ fn style_tile(
     } else {
         colors.surface
     };
-    let stroke = if on {
-        Stroke::new(2.0, colors.accent)
-    } else {
-        Stroke::NONE
-    };
     ui.painter()
-        .rect(rect, 10.0, fill, stroke, egui::StrokeKind::Inside);
+        .rect_filled(rect, 10.0, colors.selected_fill(fill, on));
     let area = Rect::from_center_size(rect.center() - vec2(0.0, 8.0), vec2(38.0, 38.0));
     ui.painter()
         .rect_filled(area, 6.0, Color32::from_rgb(40, 44, 51));
@@ -1019,7 +1014,6 @@ fn pixel_controls(state: &mut State, ui: &mut egui::Ui, p: &mut Profile, is_laye
             let [r, g, b] = render::parse_color(swatch).unwrap_or_default();
             let button = egui::Button::new("")
                 .fill(Color32::from_rgb(r, g, b))
-                .stroke(Stroke::new(1.0, pal(ui).line))
                 .corner_radius(super::widgets::PILL)
                 .min_size(vec2(28.0, 28.0));
             if ui.add(button).on_hover_text(swatch).clicked() {

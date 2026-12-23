@@ -393,7 +393,6 @@ impl App {
                     ui.add_space((wanted - ui.cursor().left()).max(12.0));
                     egui::Frame::new()
                         .fill(colors.card)
-                        .stroke(egui::Stroke::new(1.0, colors.line))
                         .corner_radius(8)
                         .inner_margin(3)
                         .show(ui, |ui| {
