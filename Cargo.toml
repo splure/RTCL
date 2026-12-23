@@ -1,6 +1,6 @@
 [package]
 name = "rtcl"
-version = "2.0.1"
+version = "2.1.1"
 edition = "2024"
 license = "MIT"
 
